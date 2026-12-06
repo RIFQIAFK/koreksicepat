@@ -59,12 +59,16 @@
             </div>
             <div class="header-btn-group">
               <button id="btnOpenCamera" class="btn btn-primary">
-                📷 Buka Kamera Live
+                📷 Kamera Live
               </button>
-              <label class="btn btn-secondary" for="nativeCamInput" title="Buka aplikasi kamera bawaan HP (cocok jika akses via HTTP)">
+              <label class="btn btn-secondary" for="nativeCamInput" title="Kamera Bawaan HP (Resolusi Penuh &amp; Auto-Fokus Tajam)">
                 📱 Kamera HP
               </label>
               <input id="nativeCamInput" type="file" accept="image/*" capture="environment" hidden />
+              <label class="btn btn-secondary" for="galleryInput" title="Pilih foto dari Galeri">
+                📂 Galeri
+              </label>
+              <input id="galleryInput" type="file" accept="image/*" hidden />
               <button id="btnLoadSample" class="btn btn-ghost btn-sm" title="Muat lembar jawaban contoh">
                 📄 Contoh
               </button>

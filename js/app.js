@@ -78,6 +78,7 @@ const els = {
 
   // Camera & Canvas
   nativeCamInput: $('nativeCamInput'),
+  galleryInput: $('galleryInput'),
   btnOpenCamera: $('btnOpenCamera'),
   btnOpenCameraHero: $('btnOpenCameraHero'),
   btnCloseCamera: $('btnCloseCamera'),
@@ -326,34 +327,22 @@ function captureFromLiveCamera() {
     return;
   }
 
-  // Match the exact visible crop of object-fit: cover so guide boxes align 1:1
+  // Capture full uncropped high-resolution camera sensor frame (up to 1600px)
+  // so left/right columns (1 and 20) are never cut off and lines stay super sharp!
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  const rect = video.getBoundingClientRect();
-  const displayAspect = rect.width / Math.max(1, rect.height);
-  const videoAspect = vw / vh;
+  const maxDim = 1600;
+  const scale = Math.min(1, maxDim / Math.max(vw, vh));
+  const outW = Math.round(vw * scale);
+  const outH = Math.round(vh * scale);
 
-  let sx = 0, sy = 0, sw = vw, sh = vh;
-  if (videoAspect > displayAspect) {
-    sw = vh * displayAspect;
-    sx = (vw - sw) / 2;
-  } else {
-    sh = vw / displayAspect;
-    sy = (vh - sh) / 2;
-  }
-
-  const outW = Math.min(1280, Math.round(sw));
-  const outH = Math.round(outW / displayAspect);
   const c = document.createElement('canvas');
   c.width = outW;
   c.height = outH;
   const ctx = c.getContext('2d');
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
+  ctx.drawImage(video, 0, 0, outW, outH);
 
-  // Measure exact guide box positions on screen BEFORE hiding camera
-  lastLiveCameraQuads = measureLiveGuideQuads();
-
-  const dataUrl = c.toDataURL('image/jpeg', 0.92);
+  const dataUrl = c.toDataURL('image/jpeg', 0.94);
   stopCamera();
   loadImageFromSrc(dataUrl, 'camera-live');
 }
@@ -413,24 +402,33 @@ function loadImageFromSrc(src, label = '') {
     els.sheetCanvas.height = Math.round(img.naturalHeight * scale);
 
     if (label === 'sample') {
-      state.quads = getDefaultQuads();
+      // Run the REAL auto-detector even on the sample sheet!
+      state.quads = autoDetectTableQuads(img);
       els.inpNama.value = 'INTAN ZALIANTY';
       els.inpKelas.value = 'XII 1';
       els.inpMapel.value = 'Ekonomi';
       els.inpNoPeserta.value = '12-018';
-      showToast('Contoh lembar jawaban dimuat! Klik "Koreksi Ulang" untuk mencoba.');
+      showToast('Contoh lembar jawaban dimuat & tabel terdeteksi otomatis!');
     } else {
-      // Auto-snap grid directly to the printed Table 1 & Table 2 on ANY photo!
       state.quads = autoDetectTableQuads(img);
     }
 
     drawCanvas();
     renderResults();
 
-    // Auto-scan immediately after camera capture!
-    if ((label === 'camera-live' || label === 'camera-native') && els.chkAutoScanAfterCapture.checked) {
+    // Auto-scan immediately after camera or gallery selection!
+    if (
+      (label === 'camera-live' || label === 'camera-native' || label === 'gallery') &&
+      els.chkAutoScanAfterCapture.checked
+    ) {
       if (state.mode === 'offline') {
-        runOfflineScan(true);
+        runOfflineScan(false);
+        if (state.quads._detected) {
+          const ralatCount = state.results.filter((q) => q.cancelled.length > 0).length;
+          showToast(`✓ Tabel terkunci otomatis! (${ralatCount} ralat/coretan terdeteksi)`);
+        } else {
+          showToast('⚠ Tabel kurang jelas/terpotong — geser sudut biru/ungu atau foto lebih datar.');
+        }
       } else {
         runAIScan();
       }
@@ -452,6 +450,14 @@ els.nativeCamInput.addEventListener('change', (e) => {
   if (!file) return;
   const url = URL.createObjectURL(file);
   loadImageFromSrc(url, 'camera-native');
+  e.target.value = '';
+});
+
+els.galleryInput?.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  loadImageFromSrc(url, 'gallery');
   e.target.value = '';
 });
 
@@ -549,30 +555,48 @@ function drawQuadGrid(ctx, quad, w, h, color, label) {
   ctx.strokeStyle = color;
   ctx.lineWidth = 1.6;
 
-  // Outer quad border
+  // Outer curved border (top, right, bottom, left) matching exact quadPoint mesh!
   ctx.beginPath();
-  ctx.moveTo(quad[0].x * w, quad[0].y * h);
-  for (let i = 1; i < 4; i++) ctx.lineTo(quad[i].x * w, quad[i].y * h);
+  for (let s = 0; s <= 12; s++) {
+    const pt = quadPoint(quad, s / 12, 0);
+    if (s === 0) ctx.moveTo(pt.x * w, pt.y * h);
+    else ctx.lineTo(pt.x * w, pt.y * h);
+  }
+  for (let s = 1; s <= 5; s++) {
+    const pt = quadPoint(quad, 1, s / 5);
+    ctx.lineTo(pt.x * w, pt.y * h);
+  }
+  for (let s = 11; s >= 0; s--) {
+    const pt = quadPoint(quad, s / 12, 1);
+    ctx.lineTo(pt.x * w, pt.y * h);
+  }
+  for (let s = 4; s >= 0; s--) {
+    const pt = quadPoint(quad, 0, s / 5);
+    ctx.lineTo(pt.x * w, pt.y * h);
+  }
   ctx.closePath();
   ctx.stroke();
 
-  // Internal grid lines (20 cols, 5 rows)
-  ctx.lineWidth = 0.7;
-  ctx.globalAlpha = 0.55;
+  // Internal grid lines (20 cols, 5 rows) following snapped columns & paper bow
+  ctx.lineWidth = 0.75;
+  ctx.globalAlpha = 0.58;
   for (let c = 1; c < 20; c++) {
     const top = quadPoint(quad, c / 20, 0);
+    const mid = quadPoint(quad, c / 20, 0.5);
     const bot = quadPoint(quad, c / 20, 1);
     ctx.beginPath();
     ctx.moveTo(top.x * w, top.y * h);
+    ctx.lineTo(mid.x * w, mid.y * h);
     ctx.lineTo(bot.x * w, bot.y * h);
     ctx.stroke();
   }
   for (let r = 1; r < 5; r++) {
-    const left = quadPoint(quad, 0, r / 5);
-    const right = quadPoint(quad, 1, r / 5);
     ctx.beginPath();
-    ctx.moveTo(left.x * w, left.y * h);
-    ctx.lineTo(right.x * w, right.y * h);
+    for (let s = 0; s <= 12; s++) {
+      const pt = quadPoint(quad, s / 12, r / 5);
+      if (s === 0) ctx.moveTo(pt.x * w, pt.y * h);
+      else ctx.lineTo(pt.x * w, pt.y * h);
+    }
     ctx.stroke();
   }
   ctx.globalAlpha = 1;
@@ -674,7 +698,11 @@ function onPointerMove(evt) {
   const pos = getCanvasCoords(evt);
   const nx = Math.max(0, Math.min(1, pos.x / els.sheetCanvas.width));
   const ny = Math.max(0, Math.min(1, pos.y / els.sheetCanvas.height));
-  state.quads[state.dragging.table][state.dragging.idx] = { x: nx, y: ny };
+  const q = state.quads[state.dragging.table];
+  q[state.dragging.idx] = { x: nx, y: ny };
+  delete q._colU;
+  delete q._bowTop;
+  delete q._bowBot;
   drawCanvas();
   drawLoupe(nx, ny);
 }
@@ -701,7 +729,11 @@ els.btnAutoDetect.addEventListener('click', () => {
   if (!state.image) return;
   state.quads = autoDetectTableQuads(state.image);
   drawCanvas();
-  showToast('Auto-deteksi posisi tabel selesai. Sesuaikan sudut bila perlu.');
+  if (state.quads._detected) {
+    showToast('✓ Tabel 1 & Tabel 2 berhasil dikunci otomatis!');
+  } else {
+    showToast('⚠ Garis tabel kurang jelas — silakan sesuaikan 4 sudut secara manual.');
+  }
   if (state.results) runOfflineScan(false);
 });
 
