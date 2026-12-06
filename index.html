@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#2563eb" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>KoreksiCepat — Scanner Kamera Lembar Jawaban (X &amp; Coretan =)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">✓</div>
+        <div>
+          <h1>KoreksiCepat</h1>
+          <p class="brand-sub">Scanner Kamera Lembar Jawaban (Silang X, Coretan <code>=</code> &amp; Ganti Jawaban)</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs desktop-nav" role="tablist">
+        <button class="nav-tab active" data-tab="scanner" role="tab" aria-selected="true">
+          <span>📷 Kamera &amp; Koreksi</span>
+        </button>
+        <button class="nav-tab" data-tab="key" role="tab" aria-selected="false">
+          <span>🔑 Kunci Jawaban</span>
+          <span class="pill-count" id="navKeyCount">40</span>
+        </button>
+        <button class="nav-tab" data-tab="rekap" role="tab" aria-selected="false">
+          <span>📊 Rekap Kelas</span>
+          <span class="pill-count" id="navRekapCount">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="btnSettings" class="btn btn-ghost btn-sm" title="Pengaturan AI Vision">
+          ⚙ <span class="hide-xs">AI</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <!-- ==================== TAB 1: KAMERA & KOREKSI ==================== -->
+    <section id="tab-scanner" class="tab-panel active">
+      <div class="workspace-grid">
+        <!-- LEFT COLUMN: LIVE CAMERA / CAPTURED SHEET CANVAS -->
+        <div class="panel canvas-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Scanner Kamera Lembar Jawaban</h2>
+              <p class="muted">Arahkan kamera ke lembar jawaban hingga Tabel 1 (1–20) &amp; Tabel 2 (21–40) pas di bingkai panduan, lalu jepret.</p>
+            </div>
+            <div class="header-btn-group">
+              <button id="btnOpenCamera" class="btn btn-primary">
+                📷 Buka Kamera Live
+              </button>
+              <label class="btn btn-secondary" for="nativeCamInput" title="Buka aplikasi kamera bawaan HP (cocok jika akses via HTTP)">
+                📱 Kamera HP
+              </label>
+              <input id="nativeCamInput" type="file" accept="image/*" capture="environment" hidden />
+              <button id="btnLoadSample" class="btn btn-ghost btn-sm" title="Muat lembar jawaban contoh">
+                📄 Contoh
+              </button>
+            </div>
+          </div>
+
+          <!-- Scanner Mode Bar -->
+          <div class="mode-bar">
+            <div class="mode-switch" role="radiogroup" aria-label="Mode Pemindaian">
+              <button class="mode-btn active" data-mode="offline" id="btnModeOffline">
+                <strong>Offline (Grid OMR)</strong>
+                <span>Instan tanpa API Key</span>
+              </button>
+              <button class="mode-btn" data-mode="ai" id="btnModeAI">
+                <strong>AI Vision (Gemini)</strong>
+                <span>Auto baca X, =, Nama &amp; Essay</span>
+              </button>
+            </div>
+
+            <div class="scan-cta-group">
+              <button id="btnScanNow" class="btn btn-accent" disabled>
+                🔍 Koreksi Ulang
+              </button>
+            </div>
+          </div>
+
+          <!-- Offline Calibration Controls (collapsible on mobile) -->
+          <details id="offlineDetails" class="calibration-details" open>
+            <summary class="calibration-summary">
+              <span>🎛 Kalibrasi Grid &amp; Sensitivitas Coretan (<code>=</code>)</span>
+            </summary>
+            <div id="offlineControls" class="calibration-bar">
+              <div class="cal-row">
+                <button id="btnAutoDetect" class="btn btn-sm btn-secondary" disabled>✨ Auto-Deteksi Tabel</button>
+                <button id="btnResetCorners" class="btn btn-sm btn-ghost" disabled>↺ Reset Sudut</button>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="chkShowOverlay" checked />
+                  <span>Overlay Hasil</span>
+                </label>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="chkShowGrid" checked />
+                  <span>Garis Grid</span>
+                </label>
+              </div>
+              <div class="cal-sliders">
+                <div class="slider-group">
+                  <label for="sliderInk">Sensitivitas Tinta (X): <strong id="valInk">18</strong></label>
+                  <input type="range" id="sliderInk" min="8" max="45" value="18" />
+                </div>
+                <div class="slider-group">
+                  <label for="sliderCancel">Sensitivitas Coretan (=): <strong id="valCancel">55</strong></label>
+                  <input type="range" id="sliderCancel" min="25" max="90" value="55" />
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Canvas & Live Camera Stage -->
+          <div class="canvas-stage" id="canvasStage">
+            <!-- Initial Empty State: Camera-first -->
+            <div class="drop-placeholder" id="dropPlaceholder">
+              <div class="drop-icon">📷</div>
+              <h3>Siap Memindai dengan Kamera</h3>
+              <p>Tekan <strong>Buka Kamera Live</strong> untuk memindai langsung dengan bingkai panduan Tabel 1 (1–20) &amp; Tabel 2 (21–40). Tanda <strong>X</strong> sah, <strong>=</strong> atau <strong>coretan</strong> otomatis dibatalkan.</p>
+              <div class="drop-actions">
+                <button class="btn btn-primary btn-lg" id="btnOpenCameraHero">📷 Buka Kamera Live</button>
+                <label class="btn btn-secondary" for="nativeCamInput">📱 Kamera Bawaan HP</label>
+                <button class="btn btn-ghost-light" id="btnLoadSampleInner">📄 Coba Contoh Lembar</button>
+              </div>
+            </div>
+
+            <!-- Live Camera Viewfinder -->
+            <div class="camera-view" id="cameraView" hidden>
+              <video id="cameraVideo" autoplay playsinline muted></video>
+              <!-- Guide Frame Overlay for Tabel 1 & Tabel 2 -->
+              <div class="camera-guide-overlay" aria-hidden="true">
+                <div class="guide-hint">Paskan kotak Tabel 1 &amp; Tabel 2 ke dalam bingkai</div>
+                <div class="guide-box guide-box-t1">
+                  <span>Tabel 1 (No. 1–20 · A–E)</span>
+                </div>
+                <div class="guide-box guide-box-t2">
+                  <span>Tabel 2 (No. 21–40 · A–E)</span>
+                </div>
+              </div>
+              <!-- Camera Top Controls -->
+              <div class="camera-top-controls">
+                <button id="btnCloseCamera" class="cam-pill-btn" title="Tutup Kamera">✕ Tutup</button>
+                <div class="cam-top-right">
+                  <button id="btnToggleTorch" class="cam-pill-btn" hidden title="Lampu Flash / Senter">🔦 Flash</button>
+                  <button id="btnSwitchCamera" class="cam-pill-btn" title="Ganti Kamera Depan/Belakang">🔄 Putar</button>
+                </div>
+              </div>
+              <!-- Camera Bottom Shutter Bar -->
+              <div class="camera-bottom-bar">
+                <label class="cam-sub-btn" for="nativeCamInput" title="Pakai Kamera Bawaan HP">📱 Native</label>
+                <button id="btnCapturePhoto" class="shutter-btn" aria-label="Jepret &amp; Koreksi">
+                  <span class="shutter-inner"></span>
+                </button>
+                <label class="cam-sub-btn cam-auto-toggle" title="Otomatis koreksi setelah jepret">
+                  <input type="checkbox" id="chkAutoScanAfterCapture" checked />
+                  <span>Auto</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Captured Photo + OMR Overlay Canvas -->
+            <canvas id="sheetCanvas" hidden></canvas>
+            <canvas id="loupeCanvas" width="150" height="150" hidden></canvas>
+
+            <!-- Floating Retake Button when photo is captured -->
+            <button id="btnRetakeFloat" class="retake-float-btn" hidden>
+              📷 Foto Ulang
+            </button>
+          </div>
+
+          <!-- Legend -->
+          <div class="legend-bar">
+            <span class="legend-item"><i class="dot dot-correct"></i> Benar (X)</span>
+            <span class="legend-item"><i class="dot dot-wrong"></i> Salah (X)</span>
+            <span class="legend-item"><i class="dot dot-cancelled"></i> Dicoret / <code>=</code></span>
+            <span class="legend-item"><i class="dot dot-multi"></i> Ganda</span>
+            <span class="legend-item"><i class="dot dot-t1"></i> Tabel 1</span>
+            <span class="legend-item"><i class="dot dot-t2"></i> Tabel 2</span>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: RESULTS, CANCELLATION INSPECTOR & STUDENT INFO -->
+        <div class="panel results-panel" id="resultsPanel">
+          <!-- Score Summary Cards (Shown first on mobile!) -->
+          <div class="score-grid">
+            <div class="score-box score-main">
+              <span class="score-label">Nilai Akhir</span>
+              <strong class="score-val" id="statNilai">—</strong>
+              <span class="score-sub" id="statNilaiSub">PG 100%</span>
+            </div>
+            <div class="score-box score-ok">
+              <span class="score-label">Benar</span>
+              <strong class="score-val" id="statBenar">0</strong>
+              <span class="score-sub">dari 40 soal</span>
+            </div>
+            <div class="score-box score-err">
+              <span class="score-label">Salah</span>
+              <strong class="score-val" id="statSalah">0</strong>
+              <span class="score-sub" id="statKosong">Kosong: 0</span>
+            </div>
+            <div class="score-box score-warn">
+              <span class="score-label">Dicoret (=)</span>
+              <strong class="score-val" id="statRalat">0</strong>
+              <span class="score-sub">otomatis dikenali</span>
+            </div>
+          </div>
+
+          <!-- Student Metadata -->
+          <div class="student-card">
+            <div class="student-card-head">
+              <h3>Data Siswa</h3>
+              <button id="btnSaveToRekap" class="btn btn-sm btn-primary" disabled>💾 Simpan ke Rekap</button>
+            </div>
+            <div class="student-inputs">
+              <div class="field">
+                <label for="inpNama">Nama Siswa</label>
+                <input type="text" id="inpNama" placeholder="Contoh: INTAN ZALIANTY" />
+              </div>
+              <div class="field">
+                <label for="inpKelas">Kelas / Program</label>
+                <input type="text" id="inpKelas" placeholder="Contoh: XII 1" />
+              </div>
+              <div class="field">
+                <label for="inpMapel">Mata Pelajaran</label>
+                <input type="text" id="inpMapel" placeholder="Contoh: Ekonomi" />
+              </div>
+              <div class="field">
+                <label for="inpNoPeserta">No. Peserta</label>
+                <input type="text" id="inpNoPeserta" placeholder="Contoh: 12-018" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Result Sub-tabs -->
+          <div class="subtabs">
+            <button class="subtab active" data-subtab="all">Semua (1–40)</button>
+            <button class="subtab" data-subtab="ralat">
+              Coretan (=) <span class="badge-warn" id="badgeRalatCount">0</span>
+            </button>
+            <button class="subtab" data-subtab="essay">Essay</button>
+          </div>
+
+          <!-- Subtab 1: All 40 Answers -->
+          <div id="subtab-all" class="subtab-panel active">
+            <div class="filter-strip">
+              <span class="muted small">Tap huruf untuk ubah manual:</span>
+              <select id="filterStatus" class="select-sm">
+                <option value="all">Semua</option>
+                <option value="wrong">Hanya Salah</option>
+                <option value="changed">Hanya Dicoret (=)</option>
+                <option value="review">Kosong / Ganda</option>
+              </select>
+            </div>
+            <div class="answers-table-wrap">
+              <table class="answers-table">
+                <thead>
+                  <tr>
+                    <th>No</th>
+                    <th>Terbaca</th>
+                    <th>Dicoret (<code>=</code>)</th>
+                    <th>Kunci</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="answersTableBody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">Buka kamera lalu jepret lembar jawaban untuk langsung mengoreksi.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Subtab 2: Cancelled / Changed Answers Inspector -->
+          <div id="subtab-ralat" class="subtab-panel">
+            <div class="ralat-intro">
+              <strong>Deteksi Coretan (<code>=</code>) &amp; Ganti Jawaban:</strong>
+              Soal dengan coretan <code>=</code> atau arsir yang diganti jawaban baru ditampilkan beserta potongan foto aslinya.
+            </div>
+            <div id="ralatList" class="ralat-list">
+              <div class="empty-state-sm">Belum ada ralat/coretan terdeteksi.</div>
+            </div>
+          </div>
+
+          <!-- Subtab 3: Essay -->
+          <div id="subtab-essay" class="subtab-panel">
+            <div class="essay-box">
+              <div class="essay-weight-row">
+                <label class="toggle-inline">
+                  <input type="checkbox" id="chkIncludeEssay" />
+                  <span>Hitung Nilai Essay ke Nilai Akhir</span>
+                </label>
+                <div class="weight-inputs">
+                  <span>PG: <input type="number" id="inpWeightPG" value="70" min="0" max="100" />%</span>
+                  <span>Essay: <input type="number" id="inpWeightEssay" value="30" min="0" max="100" />%</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="inpScoreEssay">Skor Essay (0 – 100)</label>
+                <input type="number" id="inpScoreEssay" min="0" max="100" value="0" />
+              </div>
+              <div class="field">
+                <label for="txtEssayNotes">Catatan / Transkripsi Jawaban Essay</label>
+                <textarea id="txtEssayNotes" rows="6" placeholder="Catatan guru atau hasil pembacaan otomatis AI untuk Bagian B (Essay)..."></textarea>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: KUNCI JAWABAN ==================== -->
+    <section id="tab-key" class="tab-panel">
+      <div class="panel key-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Pengaturan Kunci Jawaban (Soal 1 – 40)</h2>
+            <p class="muted">Ketik 40 huruf A–E atau tap pilihan di bawah ini. Tersimpan otomatis di HP/browser.</p>
+          </div>
+          <div class="header-btn-group">
+            <input type="text" id="inpKeyPresetName" class="input-sm" placeholder="Nama Paket (mis. Ekonomi XII)" />
+            <button id="btnSaveKeyPreset" class="btn btn-secondary btn-sm">💾 Simpan Paket</button>
+            <select id="selKeyPresets" class="select-sm">
+              <option value="">— Paket Tersimpan —</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="quick-key-bar">
+          <label for="inpQuickKey">Input Cepat (40 huruf A–E):</label>
+          <div class="quick-key-row">
+            <input type="text" id="inpQuickKey" placeholder="Contoh: CBDEEEAAAEAAABC..." />
+            <button id="btnApplyQuickKey" class="btn btn-primary">Terapkan</button>
+            <button id="btnUseSampleKey" class="btn btn-ghost">Contoh Kunci</button>
+          </div>
+        </div>
+
+        <div class="key-grids-container">
+          <div>
+            <h3 class="grid-title">Tabel 1 (Nomor 1 – 20)</h3>
+            <div id="keyGrid1" class="key-grid"></div>
+          </div>
+          <div>
+            <h3 class="grid-title">Tabel 2 (Nomor 21 – 40)</h3>
+            <div id="keyGrid2" class="key-grid"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: REKAP KELAS ==================== -->
+    <section id="tab-rekap" class="tab-panel">
+      <div class="panel rekap-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Rekap Nilai Kelas</h2>
+            <p class="muted">Semua hasil koreksi yang Anda simpan terkumpul di sini dan siap diekspor ke Excel (CSV).</p>
+          </div>
+          <div class="header-btn-group">
+            <button id="btnExportCSV" class="btn btn-primary">📊 Export CSV</button>
+            <button id="btnClearRekap" class="btn btn-danger-ghost btn-sm">🗑 Hapus</button>
+          </div>
+        </div>
+
+        <div class="rekap-stats-row">
+          <div class="mini-stat"><span>Total Siswa</span><strong id="rekapTotal">0</strong></div>
+          <div class="mini-stat"><span>Rata-rata</span><strong id="rekapAvg">—</strong></div>
+          <div class="mini-stat"><span>Tertinggi</span><strong id="rekapMax">—</strong></div>
+          <div class="mini-stat"><span>Terendah</span><strong id="rekapMin">—</strong></div>
+        </div>
+
+        <div class="rekap-table-wrap">
+          <table class="rekap-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Nama Siswa</th>
+                <th>Kelas</th>
+                <th>No. Peserta</th>
+                <th>Mapel</th>
+                <th>Benar</th>
+                <th>Salah</th>
+                <th>Ralat (=)</th>
+                <th>PG</th>
+                <th>Essay</th>
+                <th>Akhir</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="rekapTableBody">
+              <tr>
+                <td colspan="12" class="empty-cell">Belum ada data siswa yang disimpan.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MOBILE BOTTOM NAVIGATION BAR ==================== -->
+  <nav class="mobile-bottom-nav" aria-label="Navigasi Mobile">
+    <button class="mnav-btn active" data-tab="scanner">
+      <span class="mnav-icon">📷</span>
+      <span>Kamera</span>
+    </button>
+    <button class="mnav-btn" data-tab="key">
+      <span class="mnav-icon">🔑</span>
+      <span>Kunci</span>
+      <em class="mnav-badge" id="mNavKeyCount">40</em>
+    </button>
+    <button class="mnav-btn" data-tab="rekap">
+      <span class="mnav-icon">📊</span>
+      <span>Rekap</span>
+      <em class="mnav-badge" id="mNavRekapCount">0</em>
+    </button>
+    <button class="mnav-btn" id="btnSettingsMobile">
+      <span class="mnav-icon">⚙</span>
+      <span>AI Vision</span>
+    </button>
+  </nav>
+
+  <!-- ==================== MODAL PENGATURAN AI ==================== -->
+  <div id="settingsModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙ Pengaturan AI Vision (Gemini API)</h3>
+        <button id="btnCloseSettings" class="btn-icon-close" aria-label="Tutup">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small">
+          Mode AI Vision memakai Google Gemini untuk mengenali silang <code>X</code>, coretan <code>=</code>, arsir batal, identitas siswa, dan transkripsi essay meski foto kamera miring atau kurang terang.
+        </p>
+        <div class="field">
+          <label for="inpGeminiKey">Gemini API Key</label>
+          <input type="password" id="inpGeminiKey" placeholder="AIza..." autocomplete="off" />
+          <span class="hint">Disimpan lokal di HP/browser Anda. Dapatkan gratis di Google AI Studio.</span>
+        </div>
+        <div class="field">
+          <label for="selGeminiModel">Model Gemini</label>
+          <select id="selGeminiModel">
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen (Rekomendasi — Cepat &amp; Akurat)</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Super Cepat &amp; Hemat)</option>
+            <option value="gemini-4-neon">gemini-4-neon (Akurasi Maksimal)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="toggle-inline">
+            <input type="checkbox" id="chkAIReadEssay" checked />
+            <span>Ikut baca &amp; rangkum Bagian B (Essay) saat scan AI</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnSaveSettings" class="btn btn-primary">Simpan Pengaturan</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
