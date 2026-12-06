@@ -311,7 +311,7 @@ async function startCamera(facingMode = state.camera.facingMode) {
       els.btnToggleTorch.hidden = false;
     }
 
-    showToast('Kamera aktif! Paskan Tabel 1 & Tabel 2 ke dalam bingkai lalu jepret.');
+    showToast('Kamera aktif! Foto bebas bagian Pilihan Ganda, kotak akan menyesuaikan otomatis.');
   } catch (err) {
     console.warn('Camera error:', err);
     showToast('Kamera tidak tersedia/ditolak. Membuka kamera bawaan HP...');
@@ -419,9 +419,8 @@ function loadImageFromSrc(src, label = '') {
       els.inpMapel.value = 'Ekonomi';
       els.inpNoPeserta.value = '12-018';
       showToast('Contoh lembar jawaban dimuat! Klik "Koreksi Ulang" untuk mencoba.');
-    } else if (label === 'camera-live') {
-      state.quads = lastLiveCameraQuads || getDefaultQuads();
     } else {
+      // Auto-snap grid directly to the printed Table 1 & Table 2 on ANY photo!
       state.quads = autoDetectTableQuads(img);
     }
 

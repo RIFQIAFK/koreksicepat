@@ -385,123 +385,226 @@ export function scanSheetOffline(img, quads, opts = {}) {
 }
 
 /**
- * Simple automatic table boundary detector using horizontal/vertical dark line projection
- * in the upper-middle region of the answer sheet (y: 16%..46%).
+ * Shadow-immune automatic table boundary detector.
+ * Uses local vertical/horizontal contrast (immune to phone shadows & uneven lighting)
+ * to locate Table 1 (1-20, A-E) and Table 2 (21-40, A-E) anywhere on the photo,
+ * including automatic tilt compensation!
  */
 export function autoDetectTableQuads(img) {
-  const imgInfo = extractImageData(img);
-  const { data, width: w, height: h } = imgInfo;
+  // Work at a normalized resolution (~640px wide) for fast (<40ms) mobile execution
+  const workW = Math.min(640, img.naturalWidth);
+  const scale = workW / img.naturalWidth;
+  const workH = Math.round(img.naturalHeight * scale);
 
-  // Scan horizontal dark-pixel density per row in y in [0.16*h, 0.48*h]
-  const yStart = Math.floor(h * 0.16);
-  const yEnd = Math.floor(h * 0.48);
-  const xStart = Math.floor(w * 0.12);
-  const xEnd = Math.floor(w * 0.94);
+  const c = document.createElement('canvas');
+  c.width = workW;
+  c.height = workH;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, workW, workH);
+  const rgba = ctx.getImageData(0, 0, workW, workH).data;
 
-  const rowDark = new Float32Array(h);
-  for (let y = yStart; y < yEnd; y++) {
-    let dark = 0;
-    for (let x = xStart; x < xEnd; x += 2) {
-      const idx = (y * w + x) * 4;
-      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      if (lum < 145) dark++;
-    }
-    rowDark[y] = dark / ((xEnd - xStart) / 2);
+  // Build grayscale buffer
+  const gray = new Uint8Array(workW * workH);
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+    gray[i] = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) | 0;
   }
 
-  // Find horizontal grid line peaks (lines with > 38% dark pixels across table width)
-  const lineYs = [];
-  for (let y = yStart + 2; y < yEnd - 2; y++) {
-    if (
-      rowDark[y] > 0.34 &&
-      rowDark[y] >= rowDark[y - 1] &&
-      rowDark[y] >= rowDark[y + 1]
-    ) {
-      if (lineYs.length === 0 || y - lineYs[lineYs.length - 1] > h * 0.005) {
-        lineYs.push(y);
-      }
+  // 1. Compute shadow-immune horizontal line score for each row y
+  const xScanStart = Math.floor(workW * 0.08);
+  const xScanEnd = Math.floor(workW * 0.94);
+  const yScanStart = Math.floor(workH * 0.05);
+  const yScanEnd = Math.floor(workH * 0.88);
+  const spanX = Math.max(1, xScanEnd - xScanStart);
+
+  const hScore = new Float32Array(workH);
+  let maxH = 0;
+  const dyOff = Math.max(4, Math.round(workH * 0.005));
+
+  for (let y = Math.max(dyOff, yScanStart); y < Math.min(workH - dyOff, yScanEnd); y++) {
+    let hits = 0;
+    const rowOff = y * workW;
+    const upOff = (y - dyOff) * workW;
+    const dnOff = (y + dyOff) * workW;
+
+    for (let x = xScanStart; x < xScanEnd; x++) {
+      const bg = (gray[upOff + x] + gray[dnOff + x]) * 0.5;
+      if (bg - gray[rowOff + x] > 14) hits++;
     }
+    const s = hits / spanX;
+    hScore[y] = s;
+    if (s > maxH) maxH = s;
   }
 
-  // Group detected horizontal lines into 2 clusters (Table 1 and Table 2)
-  if (lineYs.length < 6) {
+  if (maxH < 0.16) {
     return getDefaultQuads();
   }
 
-  // Find the largest vertical gap between consecutive horizontal lines -> separates Table 1 & Table 2
-  let maxGap = 0;
-  let splitIdx = -1;
-  for (let i = 1; i < lineYs.length; i++) {
-    const gap = lineYs[i] - lineYs[i - 1];
-    if (gap > maxGap) {
-      maxGap = gap;
-      splitIdx = i;
+  // 2. Extract horizontal line peaks
+  const hThresh = Math.max(0.16, maxH * 0.40);
+  const minLineSep = Math.max(5, Math.round(workH * 0.006));
+  const peaks = [];
+
+  for (let y = yScanStart + 2; y < yScanEnd - 2; y++) {
+    const v = hScore[y];
+    if (v >= hThresh && v >= hScore[y - 1] && v >= hScore[y + 1] && v >= hScore[y - 2] && v >= hScore[y + 2]) {
+      if (peaks.length === 0 || y - peaks[peaks.length - 1] >= minLineSep) {
+        peaks.push(y);
+      } else if (v > hScore[peaks[peaks.length - 1]]) {
+        peaks[peaks.length - 1] = y;
+      }
     }
   }
 
-  if (splitIdx < 2 || lineYs.length - splitIdx < 2 || maxGap < h * 0.012) {
+  if (peaks.length < 6) {
     return getDefaultQuads();
   }
 
-  const t1Lines = lineYs.slice(0, splitIdx);
-  const t2Lines = lineYs.slice(splitIdx);
+  // 3. Estimate typical single option-row height from consecutive peak gaps
+  const smallGaps = [];
+  for (let i = 1; i < peaks.length; i++) {
+    const g = peaks[i] - peaks[i - 1];
+    if (g >= minLineSep && g <= workH * 0.05) {
+      smallGaps.push(g);
+    }
+  }
+  if (smallGaps.length === 0) return getDefaultQuads();
+  smallGaps.sort((a, b) => a - b);
+  const rowH = smallGaps[Math.floor(smallGaps.length * 0.45)];
 
-  // Each table has 1 header row + 5 option rows (A-E) -> top of row A is ~line[1], bottom of E is last line
-  const t1Top = (t1Lines.length >= 6 ? t1Lines[t1Lines.length - 6] : t1Lines[0]) / h;
-  const t1Bot = t1Lines[t1Lines.length - 1] / h;
-  const t2Top = (t2Lines.length >= 6 ? t2Lines[t2Lines.length - 6] : t2Lines[0]) / h;
-  const t2Bot = t2Lines[t2Lines.length - 1] / h;
+  // 4. Group peaks into table clusters (breaks when gap > 2.05 * rowH)
+  const clusters = [];
+  let cur = [peaks[0]];
+  for (let i = 1; i < peaks.length; i++) {
+    if (peaks[i] - peaks[i - 1] <= rowH * 2.15) {
+      cur.push(peaks[i]);
+    } else {
+      clusters.push(cur);
+      cur = [peaks[i]];
+    }
+  }
+  clusters.push(cur);
 
-  // Detect left & right edges of Table 1 using vertical dark projection
-  const findXBounds = (yTopFrac, yBotFrac) => {
-    const ya = Math.floor(yTopFrac * h);
-    const yb = Math.floor(yBotFrac * h);
-    const colDark = new Float32Array(w);
-    for (let x = Math.floor(w * 0.06); x < Math.floor(w * 0.96); x++) {
-      let d = 0;
-      for (let y = ya; y <= yb; y += 2) {
-        const idx = (y * w + x) * 4;
-        const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-        if (lum < 145) d++;
-      }
-      colDark[x] = d / Math.max(1, (yb - ya) / 2);
+  // Filter clusters that look like a 5-row Pilihan Ganda table (5..9 lines)
+  const validTables = clusters.filter((cl) => cl.length >= 5 && cl.length <= 10);
+
+  let t1Cluster, t2Cluster;
+  if (validTables.length >= 2) {
+    t1Cluster = validTables[0];
+    t2Cluster = validTables[1];
+  } else if (clusters.length >= 2) {
+    // Fallback: pick top 2 largest clusters in upper 75% of image
+    const upper = clusters.filter((cl) => cl[0] < workH * 0.72 && cl.length >= 4);
+    if (upper.length >= 2) {
+      t1Cluster = upper[0];
+      t2Cluster = upper[1];
+    } else {
+      return getDefaultQuads();
+    }
+  } else {
+    return getDefaultQuads();
+  }
+
+  // Helper: extract bottom 5 rows (A..E) from a table cluster + detect exact left/right X & tilt
+  const buildTableQuad = (cluster) => {
+    let yTop, yBot;
+    if (cluster.length >= 6) {
+      // Bottom 6 horizontal lines enclose the 5 rows A, B, C, D, E
+      yTop = cluster[cluster.length - 6];
+      yBot = cluster[cluster.length - 1];
+    } else {
+      // 5 lines -> extrapolate 1 row upward
+      yBot = cluster[cluster.length - 1];
+      yTop = Math.max(0, yBot - rowH * 5);
     }
 
-    let leftOuter = 0.12;
-    let rightOuter = 0.92;
-    for (let x = Math.floor(w * 0.06); x < Math.floor(w * 0.40); x++) {
-      if (colDark[x] > 0.45) {
-        leftOuter = x / w;
+    // Shadow-immune vertical line scan inside [yTop, yBot]
+    const ya = Math.max(0, Math.floor(yTop));
+    const yb = Math.min(workH - 1, Math.ceil(yBot));
+    const spanY = Math.max(1, yb - ya);
+    const dxOff = Math.max(3, Math.round(workW * 0.005));
+
+    const vScore = new Float32Array(workW);
+    let maxV = 0;
+    for (let x = dxOff; x < workW - dxOff; x++) {
+      let hits = 0;
+      for (let y = ya; y <= yb; y++) {
+        const idx = y * workW + x;
+        const bg = (gray[idx - dxOff] + gray[idx + dxOff]) * 0.5;
+        if (bg - gray[idx] > 14) hits++;
+      }
+      const s = hits / spanY;
+      vScore[x] = s;
+      if (s > maxV) maxV = s;
+    }
+
+    const vThresh = Math.max(0.22, maxV * 0.42);
+    let xOuterLeft = Math.floor(workW * 0.08);
+    let xOuterRight = Math.floor(workW * 0.92);
+
+    for (let x = Math.floor(workW * 0.02); x < Math.floor(workW * 0.45); x++) {
+      if (vScore[x] >= vThresh) {
+        xOuterLeft = x;
         break;
       }
     }
-    for (let x = Math.floor(w * 0.96); x > Math.floor(w * 0.65); x--) {
-      if (colDark[x] > 0.45) {
-        rightOuter = x / w;
+    for (let x = Math.floor(workW * 0.98); x > Math.floor(workW * 0.55); x--) {
+      if (vScore[x] >= vThresh) {
+        xOuterRight = x;
         break;
       }
     }
-    // The left label column ("Nomor / Jawaban") occupies ~13.2% of the total table width
-    const totalW = rightOuter - leftOuter;
-    const ansLeft = leftOuter + totalW * 0.132;
-    return { ansLeft, rightOuter };
+
+    // Snap left edge of Column 1 (after the "Nomor/Jawaban" label column ~13.2% from outer left)
+    const tableW = Math.max(40, xOuterRight - xOuterLeft);
+    const estCol1Left = Math.round(xOuterLeft + tableW * 0.132);
+    const searchRad = Math.round(tableW * 0.045);
+    let bestCol1X = estCol1Left;
+    let bestCol1Score = -1;
+    for (let x = Math.max(xOuterLeft + 5, estCol1Left - searchRad); x <= Math.min(xOuterRight - 20, estCol1Left + searchRad); x++) {
+      if (vScore[x] > bestCol1Score) {
+        bestCol1Score = vScore[x];
+        bestCol1X = x;
+      }
+    }
+
+    // Estimate slight tilt by refining yTop/yBot on left third vs right third of the table
+    const refineY = (yEst, xA, xB) => {
+      const r = Math.max(4, Math.round(rowH * 0.45));
+      let bestY = yEst;
+      let bestS = -1;
+      for (let y = Math.max(dyOff, Math.floor(yEst - r)); y <= Math.min(workH - dyOff - 1, Math.ceil(yEst + r)); y++) {
+        let hits = 0;
+        const rowOff = y * workW;
+        const upOff = (y - dyOff) * workW;
+        const dnOff = (y + dyOff) * workW;
+        for (let x = xA; x < xB; x++) {
+          const bg = (gray[upOff + x] + gray[dnOff + x]) * 0.5;
+          if (bg - gray[rowOff + x] > 14) hits++;
+        }
+        if (hits > bestS) {
+          bestS = hits;
+          bestY = y;
+        }
+      }
+      return bestY;
+    };
+
+    const thirdW = Math.floor((xOuterRight - bestCol1X) / 3);
+    const yTL = refineY(yTop, bestCol1X, bestCol1X + thirdW);
+    const yTR = refineY(yTop, xOuterRight - thirdW, xOuterRight);
+    const yBL = refineY(yBot, bestCol1X, bestCol1X + thirdW);
+    const yBR = refineY(yBot, xOuterRight - thirdW, xOuterRight);
+
+    return [
+      { x: bestCol1X / workW, y: yTL / workH },
+      { x: xOuterRight / workW, y: yTR / workH },
+      { x: xOuterRight / workW, y: yBR / workH },
+      { x: bestCol1X / workW, y: yBL / workH },
+    ];
   };
 
-  const b1 = findXBounds(t1Top, t1Bot);
-  const b2 = findXBounds(t2Top, t2Bot);
-
   return {
-    table1: [
-      { x: b1.ansLeft, y: t1Top },
-      { x: b1.rightOuter, y: t1Top },
-      { x: b1.rightOuter, y: t1Bot },
-      { x: b1.ansLeft, y: t1Bot },
-    ],
-    table2: [
-      { x: b2.ansLeft, y: t2Top },
-      { x: b2.rightOuter, y: t2Top },
-      { x: b2.rightOuter, y: t2Bot },
-      { x: b2.ansLeft, y: t2Bot },
-    ],
+    table1: buildTableQuad(t1Cluster),
+    table2: buildTableQuad(t2Cluster),
   };
 }

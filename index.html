@@ -139,23 +139,15 @@
             <!-- Live Camera Viewfinder -->
             <div class="camera-view" id="cameraView" hidden>
               <video id="cameraVideo" autoplay playsinline muted></video>
-              <!-- Guide Frame Overlay for Tabel 1 & Tabel 2 (True 5.8:1 Ratio) -->
+              <!-- Clean Free-Shoot Camera Viewfinder (Auto-Snap after capture!) -->
               <div class="camera-guide-overlay" aria-hidden="true">
-                <div class="guide-hint">Dekatkan kamera agar kotak jawaban A–E pas di bingkai</div>
-                <div class="guide-stack">
-                  <div class="guide-row-wrap">
-                    <div class="guide-side-labels"><span>A</span><span>B</span><span>C</span><span>D</span><span>E</span></div>
-                    <div class="guide-box guide-box-t1" id="guideBoxT1">
-                      <span class="guide-tag">Tabel 1 (No. 1–20)</span>
-                    </div>
-                  </div>
-                  <div class="guide-gap-label">↑ Nomor 21 – 40 ↓</div>
-                  <div class="guide-row-wrap">
-                    <div class="guide-side-labels"><span>A</span><span>B</span><span>C</span><span>D</span><span>E</span></div>
-                    <div class="guide-box guide-box-t2" id="guideBoxT2">
-                      <span class="guide-tag">Tabel 2 (No. 21–40)</span>
-                    </div>
-                  </div>
+                <div class="guide-hint">Foto bebas bagian Pilihan Ganda — kotak otomatis menyesuaikan!</div>
+                <div class="freeshoot-frame">
+                  <span class="corner-mark cm-tl"></span>
+                  <span class="corner-mark cm-tr"></span>
+                  <span class="corner-mark cm-bl"></span>
+                  <span class="corner-mark cm-br"></span>
+                  <span class="freeshoot-tip">Pastikan Tabel 1–20 &amp; 21–40 terlihat utuh &amp; datar</span>
                 </div>
               </div>
               <!-- Camera Top Controls -->
