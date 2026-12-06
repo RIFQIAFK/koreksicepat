@@ -139,14 +139,23 @@
             <!-- Live Camera Viewfinder -->
             <div class="camera-view" id="cameraView" hidden>
               <video id="cameraVideo" autoplay playsinline muted></video>
-              <!-- Guide Frame Overlay for Tabel 1 & Tabel 2 -->
+              <!-- Guide Frame Overlay for Tabel 1 & Tabel 2 (True 5.8:1 Ratio) -->
               <div class="camera-guide-overlay" aria-hidden="true">
-                <div class="guide-hint">Paskan kotak Tabel 1 &amp; Tabel 2 ke dalam bingkai</div>
-                <div class="guide-box guide-box-t1">
-                  <span>Tabel 1 (No. 1–20 · A–E)</span>
-                </div>
-                <div class="guide-box guide-box-t2">
-                  <span>Tabel 2 (No. 21–40 · A–E)</span>
+                <div class="guide-hint">Dekatkan kamera agar kotak jawaban A–E pas di bingkai</div>
+                <div class="guide-stack">
+                  <div class="guide-row-wrap">
+                    <div class="guide-side-labels"><span>A</span><span>B</span><span>C</span><span>D</span><span>E</span></div>
+                    <div class="guide-box guide-box-t1" id="guideBoxT1">
+                      <span class="guide-tag">Tabel 1 (No. 1–20)</span>
+                    </div>
+                  </div>
+                  <div class="guide-gap-label">↑ Nomor 21 – 40 ↓</div>
+                  <div class="guide-row-wrap">
+                    <div class="guide-side-labels"><span>A</span><span>B</span><span>C</span><span>D</span><span>E</span></div>
+                    <div class="guide-box guide-box-t2" id="guideBoxT2">
+                      <span class="guide-tag">Tabel 2 (No. 21–40)</span>
+                    </div>
+                  </div>
                 </div>
               </div>
               <!-- Camera Top Controls -->

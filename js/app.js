@@ -88,6 +88,8 @@ const els = {
   chkAutoScanAfterCapture: $('chkAutoScanAfterCapture'),
   cameraView: $('cameraView'),
   cameraVideo: $('cameraVideo'),
+  guideBoxT1: $('guideBoxT1'),
+  guideBoxT2: $('guideBoxT2'),
   btnLoadSample: $('btnLoadSample'),
   btnLoadSampleInner: $('btnLoadSampleInner'),
   canvasStage: $('canvasStage'),
@@ -236,21 +238,30 @@ els.btnModeAI.addEventListener('click', () => {
 });
 
 // ==================== LIVE CAMERA ENGINE ====================
-function getCameraGuideQuads() {
-  // Exact match to .guide-box-t1 (12%..92%, 26%..44%) and .guide-box-t2 (12%..92%, 50%..68%)
+let lastLiveCameraQuads = null;
+
+function measureLiveGuideQuads() {
+  const vRect = els.cameraVideo.getBoundingClientRect();
+  const r1 = els.guideBoxT1?.getBoundingClientRect();
+  const r2 = els.guideBoxT2?.getBoundingClientRect();
+  if (!vRect.width || !vRect.height || !r1 || !r2) {
+    return getDefaultQuads();
+  }
+  const toQuad = (r) => {
+    const x0 = Math.max(0, Math.min(1, (r.left - vRect.left) / vRect.width));
+    const y0 = Math.max(0, Math.min(1, (r.top - vRect.top) / vRect.height));
+    const x1 = Math.max(0, Math.min(1, (r.right - vRect.left) / vRect.width));
+    const y1 = Math.max(0, Math.min(1, (r.bottom - vRect.top) / vRect.height));
+    return [
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 },
+    ];
+  };
   return {
-    table1: [
-      { x: 0.12, y: 0.26 },
-      { x: 0.92, y: 0.26 },
-      { x: 0.92, y: 0.44 },
-      { x: 0.12, y: 0.44 },
-    ],
-    table2: [
-      { x: 0.12, y: 0.50 },
-      { x: 0.92, y: 0.50 },
-      { x: 0.92, y: 0.68 },
-      { x: 0.12, y: 0.68 },
-    ],
+    table1: toQuad(r1),
+    table2: toQuad(r2),
   };
 }
 
@@ -339,6 +350,9 @@ function captureFromLiveCamera() {
   const ctx = c.getContext('2d');
   ctx.drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
 
+  // Measure exact guide box positions on screen BEFORE hiding camera
+  lastLiveCameraQuads = measureLiveGuideQuads();
+
   const dataUrl = c.toDataURL('image/jpeg', 0.92);
   stopCamera();
   loadImageFromSrc(dataUrl, 'camera-live');
@@ -406,7 +420,7 @@ function loadImageFromSrc(src, label = '') {
       els.inpNoPeserta.value = '12-018';
       showToast('Contoh lembar jawaban dimuat! Klik "Koreksi Ulang" untuk mencoba.');
     } else if (label === 'camera-live') {
-      state.quads = getCameraGuideQuads();
+      state.quads = lastLiveCameraQuads || getDefaultQuads();
     } else {
       state.quads = autoDetectTableQuads(img);
     }
