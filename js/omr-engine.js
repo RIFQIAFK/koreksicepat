@@ -139,14 +139,11 @@ export function autoOrientSheetToCanvas(img) {
     if (eV > vertLineVar) vertLineVar = eV;
   }
 
-  // Pick candidate pair: [90, 270] if lines run vertically (sideways phone photo!), else [0, 180]
-  const candidates = vertLineVar > horizLineVar * 1.12 ? [90, 270] : [0, 180];
-
-  let bestRot = candidates[0];
-  let bestScore = -1e9;
+  // NEVER auto-flip an upright photo 180 degrees!
+  // Only rotate 90 deg if the photo is unmistakably sideways (vertical lines >> horizontal lines).
+  let bestRot = 0;
   let bestSkew = 0;
 
-  // Test at ~560px resolution so 21-tooth comb & "Nomor/Jawaban" left-label asymmetry are crystal clear!
   const testMax = 560;
   const testSc = Math.min(1, testMax / Math.max(baseCanvas.width, baseCanvas.height));
   const testBase = document.createElement('canvas');
@@ -154,20 +151,29 @@ export function autoOrientSheetToCanvas(img) {
   testBase.height = Math.round(baseCanvas.height * testSc);
   testBase.getContext('2d').drawImage(baseCanvas, 0, 0, testBase.width, testBase.height);
 
-  for (const rot of candidates) {
-    const rotCanvas = rotateSourceToCanvas(testBase, rot);
-    const quads = autoDetectTableQuads(rotCanvas);
-    let score = 0;
-    if (quads._detected) {
-      score += 100 + (quads._pairScore || 0) * 60 + (quads._labelAsym || 0) * 80;
-      const midY = 0.5 * (quads.table1[0].y + quads.table2[2].y);
-      if (midY < 0.56) score += 10;
+  if (vertLineVar > horizLineVar * 1.40) {
+    // Truly sideways phone photo -> pick between 90 and 270
+    let bestScore = -1e9;
+    for (const rot of [90, 270]) {
+      const rotCanvas = rotateSourceToCanvas(testBase, rot);
+      const quads = autoDetectTableQuads(rotCanvas);
+      let score = 0;
+      if (quads._detected) {
+        score += 100 + (quads._pairScore || 0) * 60 + (quads._labelAsym || 0) * 80;
+        const midY = 0.5 * (quads.table1[0].y + quads.table2[2].y);
+        if (midY < 0.56) score += 10;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestRot = rot;
+        bestSkew = quads._skewDeg || 0;
+      }
     }
-    if (score > bestScore) {
-      bestScore = score;
-      bestRot = rot;
-      bestSkew = quads._skewDeg || 0;
-    }
+  } else {
+    // Already upright (0 deg) — NEVER flip 180 deg! Just measure slight tilt skew.
+    const quads = autoDetectTableQuads(testBase);
+    bestRot = 0;
+    bestSkew = quads._detected ? (quads._skewDeg || 0) : 0;
   }
 
   // Apply 90-deg multiple rotation + fine tilt straightening onto the crisp output canvas!
@@ -1091,10 +1097,93 @@ export function autoDetectTableQuads(img) {
     const yTopAt = (x) => evalY(x, sliceTop, leftSlopeTop, rightSlopeTop);
     const yBotAt = (x) => evalY(x, sliceBot, leftSlopeBot, rightSlopeBot);
 
+    // 5. LOCK EXACT HORIZONTAL TABLE SPAN [xOuterLeft .. xOuterRight] USING THE 6 HORIZONTAL RUNGS!
+    // The 6 printed horizontal lines of the table ONLY exist between the left edge of "Nomor/Jawaban"
+    // and the right edge of Column 20 — they NEVER extend into the white margin or dark bedsheet!
+    const rungPres = new Float32Array(workW);
+    for (let x = 4; x < workW - 4; x++) {
+      const yt = yTopAt(x);
+      const yb = yBotAt(x);
+      const pRow = (yb - yt) / 5;
+      let hitRungs = 0;
+      let sumH = 0;
+      for (let r = 0; r <= 5; r++) {
+        const yr = Math.round(yt + r * pRow);
+        if (yr >= 2 && yr < workH - 2) {
+          const hv = Math.max(HMap[(yr - 1) * workW + x], HMap[yr * workW + x], HMap[(yr + 1) * workW + x]);
+          sumH += hv;
+          if (hv >= 0.045) hitRungs++;
+        }
+      }
+      // Require at least 4 of the 6 horizontal lines to be present at column x
+      rungPres[x] = hitRungs >= 4 ? sumH / 6 : 0;
+    }
+
+    // Smooth rungPres with a 13px moving average to bridge tiny pen/print breaks
+    const rungSm = new Float32Array(workW);
+    const winR = 6;
+    for (let x = winR; x < workW - winR; x++) {
+      let s = 0;
+      for (let dx = -winR; dx <= winR; dx++) s += rungPres[x + dx];
+      rungSm[x] = s / (2 * winR + 1);
+    }
+
+    // Find the longest continuous run where rungSm[x] >= threshold (the exact table span!)
+    let peakRung = 0;
+    for (let x = Math.floor(workW * 0.25); x < Math.floor(workW * 0.75); x++) {
+      if (rungSm[x] > peakRung) peakRung = rungSm[x];
+    }
+    const spanTh = Math.max(0.025, peakRung * 0.30);
+
+    // Expand outward from the center of the page (x = 0.5*workW) to find exact xOuterLeft & xOuterRight
+    let seedX = Math.floor(workW * 0.5);
+    let bestSeedV = -1;
+    for (let x = Math.floor(workW * 0.35); x <= Math.floor(workW * 0.65); x++) {
+      if (rungSm[x] > bestSeedV) {
+        bestSeedV = rungSm[x];
+        seedX = x;
+      }
+    }
+
+    const maxGapPx = Math.max(10, Math.round(workW * 0.022));
+    let xOuterLeft = seedX;
+    let gap = 0;
+    for (let x = seedX; x >= 4; x--) {
+      if (rungSm[x] >= spanTh) {
+        xOuterLeft = x;
+        gap = 0;
+      } else {
+        gap++;
+        if (gap > maxGapPx) break;
+      }
+    }
+
+    let xOuterRight = seedX;
+    gap = 0;
+    for (let x = seedX; x < workW - 4; x++) {
+      if (rungSm[x] >= spanTh) {
+        xOuterRight = x;
+        gap = 0;
+      } else {
+        gap++;
+        if (gap > maxGapPx) break;
+      }
+    }
+
+    const totalOuterW = Math.max(80, xOuterRight - xOuterLeft);
+    // Expected Col 1 left border is ~13.2% inside [xOuterLeft .. xOuterRight],
+    // and Col 20 right border is right at xOuterRight!
+    const estX0 = Math.round(xOuterLeft + totalOuterW * 0.132);
+    const estX20 = xOuterRight;
+    const x0Min = Math.max(xOuterLeft + 8, Math.round(estX0 - totalOuterW * 0.055));
+    const x0Max = Math.min(xOuterRight - 40, Math.round(estX0 + totalOuterW * 0.055));
+    const x20Min = Math.max(x0Max + 20, Math.round(estX20 - totalOuterW * 0.045));
+    const x20Max = Math.min(workW - 4, Math.round(estX20 + totalOuterW * 0.030));
+
     const meanH = sliceBot[5] - sliceTop[5];
     let bestComb = null;
 
-    for (let shear = -meanH * 0.16; shear <= meanH * 0.16; shear += Math.max(0.75, meanH * 0.035)) {
+    for (let shear = -meanH * 0.14; shear <= meanH * 0.14; shear += Math.max(0.75, meanH * 0.035)) {
       const vProf = new Float32Array(workW);
       for (let x = 6; x < workW - 6; x++) {
         const yt = yTopAt(x);
@@ -1119,62 +1208,30 @@ export function autoDetectTableQuads(img) {
         vSmooth[x] = 0.25 * vProf[x - 1] + 0.5 * vProf[x] + 0.25 * vProf[x + 1];
       }
 
-      const minW20 = Math.max(Math.floor(workW * 0.28), Math.floor(seed.pitch * 13));
-      const maxW20 = Math.min(Math.floor(workW * 0.93), Math.ceil(seed.pitch * 52));
-
-      for (let x0 = Math.floor(workW * 0.05); x0 <= Math.floor(workW * 0.48); x0 += 2) {
-        if (Math.max(vSmooth[x0 - 1], vSmooth[x0], vSmooth[x0 + 1]) < 0.025) continue;
-
-        for (let w20 = minW20; w20 <= maxW20; w20 += 3) {
-          const x20 = x0 + w20;
-          if (x20 >= workW - 5) break;
-          if (Math.max(vSmooth[x20 - 1], vSmooth[x20], vSmooth[x20 + 1]) < 0.025) continue;
-
+      // Search 21-tooth periodic comb STRICTLY anchored to the true horizontal rung span!
+      for (let x0 = x0Min; x0 <= x0Max; x0 += 1) {
+        for (let x20 = x20Min; x20 <= x20Max; x20 += 2) {
+          const w20 = x20 - x0;
+          if (w20 < 40) continue;
           const colW = w20 / 20;
           let teethSum = 0;
           let midSum = 0;
-          let t1 = 0, t2 = 0;
 
           for (let k = 0; k <= 20; k++) {
             const xk = Math.round(x0 + k * colW);
-            const tv = Math.max(vSmooth[xk - 1], vSmooth[xk], vSmooth[xk + 1]);
-            teethSum += tv;
-            if (k === 1) t1 = tv;
-            if (k === 2) t2 = tv;
+            teethSum += Math.max(vSmooth[xk - 1], vSmooth[xk], vSmooth[xk + 1]);
             if (k < 20) midSum += vSmooth[Math.round(x0 + (k + 0.5) * colW)];
           }
 
           const teethAvg = teethSum / 21;
-          // CRITICAL: If x0 accidentally landed on the outer "Nomor/Jawaban" border,
-          // k=1 and k=2 fall inside the wide label box where NO vertical dividers exist!
-          if (t1 < teethAvg * 0.28 || t2 < teethAvg * 0.28) continue;
-
           const midAvg = midSum / 20;
 
-          const xLabelEst = Math.round(x0 - w20 * 0.152);
-          let labelBonus = 0;
-          const radL = Math.max(3, Math.round(colW * 0.45));
-          for (let lx = Math.max(2, xLabelEst - radL); lx <= Math.min(workW - 3, xLabelEst + radL); lx++) {
-            if (vSmooth[lx] > labelBonus) labelBonus = vSmooth[lx];
-          }
+          // Gentle prior keeping x0 near estX0 and x20 near estX20
+          const anchorPenalty =
+            (Math.abs(x0 - estX0) / totalOuterW) * 0.15 +
+            (Math.abs(x20 - estX20) / totalOuterW) * 0.15;
 
-          // Penalize strongly if periodic grid columns still continue to the right of x20 (k=21, 22, 23)!
-          let rightLeak = 0;
-          for (let rk = 1; rk <= 3; rk++) {
-            const rx = x20 + Math.round(rk * colW);
-            if (rx < workW - 2) {
-              rightLeak += Math.max(vSmooth[rx - 1], vSmooth[rx], vSmooth[rx + 1]);
-            }
-          }
-          rightLeak /= 3;
-          const leftInsideLabel = x0 - Math.round(colW) > 2 ? vSmooth[x0 - Math.round(colW)] : 0;
-
-          const score =
-            teethAvg -
-            0.65 * midAvg +
-            0.20 * labelBonus -
-            0.95 * rightLeak -
-            0.45 * leftInsideLabel;
+          const score = teethAvg - 0.65 * midAvg - anchorPenalty;
 
           if (!bestComb || score > bestComb.score) {
             bestComb = { x0, x20, shear, score, vSmooth };

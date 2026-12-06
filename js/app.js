@@ -6,8 +6,8 @@ import {
   autoDetectTableQuads,
   autoOrientSheetToCanvas,
   rotateSourceToCanvas,
-} from './omr-engine.js?v=4';
-import { scanSheetWithAI } from './ai-vision.js?v=4';
+} from './omr-engine.js?v=5';
+import { scanSheetWithAI } from './ai-vision.js?v=5';
 
 // ==================== CONSTANTS & STORAGE KEYS ====================
 const STORAGE_KEYS = {
