@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -179,10 +179,12 @@
             <canvas id="sheetCanvas" hidden></canvas>
             <canvas id="loupeCanvas" width="150" height="150" hidden></canvas>
 
-            <!-- Floating Retake Button when photo is captured -->
-            <button id="btnRetakeFloat" class="retake-float-btn" hidden>
-              📷 Foto Ulang
-            </button>
+            <!-- Floating Action Pill Bar (Rotate 90 + Retake) when photo is captured -->
+            <div id="photoActionFloat" class="photo-action-float" hidden>
+              <button id="btnRotLeft" class="float-pill-btn" title="Putar Kiri 90°">⟲ Putar Kiri</button>
+              <button id="btnRotRight" class="float-pill-btn" title="Putar Kanan 90°">⟳ Putar Kanan</button>
+              <button id="btnRetakeFloat" class="float-pill-btn float-pill-primary">📷 Foto Ulang</button>
+            </div>
           </div>
 
           <!-- Legend -->
@@ -477,6 +479,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast" hidden></div>
 
-  <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/app.js?v=4"></script>
 </body>
 </html>

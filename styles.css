@@ -458,6 +458,7 @@ code {
 #loupeCanvas[hidden],
 .drop-placeholder[hidden],
 .retake-float-btn[hidden],
+.photo-action-float[hidden],
 .camera-view[hidden] {
   display: none !important;
 }
@@ -1326,21 +1327,42 @@ code {
   gap: 5px;
 }
 
-.retake-float-btn {
+.photo-action-float {
   position: absolute;
   bottom: 12px;
-  right: 12px;
-  background: rgba(15, 23, 42, 0.85);
-  color: #fff;
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+  background: rgba(15, 23, 42, 0.86);
+  padding: 5px 7px;
   border-radius: 99px;
-  padding: 9px 15px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  z-index: 8;
+  max-width: 96%;
+  white-space: nowrap;
+}
+
+.float-pill-btn {
+  background: transparent;
+  color: #fff;
+  border: none;
+  border-radius: 99px;
+  padding: 7px 11px;
   font: inherit;
-  font-size: 0.8rem;
+  font-size: 0.76rem;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-  z-index: 8;
+}
+.float-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+.float-pill-primary {
+  background: var(--primary);
+}
+.float-pill-primary:hover {
+  background: var(--primary-hover);
 }
 
 /* ==================== MOBILE BOTTOM NAV & RESPONSIVE ==================== */

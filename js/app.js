@@ -4,8 +4,10 @@ import {
   quadPoint,
   scanSheetOffline,
   autoDetectTableQuads,
-} from './omr-engine.js';
-import { scanSheetWithAI } from './ai-vision.js';
+  autoOrientSheetToCanvas,
+  rotateSourceToCanvas,
+} from './omr-engine.js?v=4';
+import { scanSheetWithAI } from './ai-vision.js?v=4';
 
 // ==================== CONSTANTS & STORAGE KEYS ====================
 const STORAGE_KEYS = {
@@ -85,6 +87,9 @@ const els = {
   btnSwitchCamera: $('btnSwitchCamera'),
   btnToggleTorch: $('btnToggleTorch'),
   btnCapturePhoto: $('btnCapturePhoto'),
+  photoActionFloat: $('photoActionFloat'),
+  btnRotLeft: $('btnRotLeft'),
+  btnRotRight: $('btnRotRight'),
   btnRetakeFloat: $('btnRetakeFloat'),
   chkAutoScanAfterCapture: $('chkAutoScanAfterCapture'),
   cameraView: $('cameraView'),
@@ -302,7 +307,7 @@ async function startCamera(facingMode = state.camera.facingMode) {
     els.cameraVideo.srcObject = stream;
     els.dropPlaceholder.hidden = true;
     els.sheetCanvas.hidden = true;
-    els.btnRetakeFloat.hidden = true;
+    els.photoActionFloat.hidden = true;
     els.cameraView.hidden = false;
 
     // Check torch/flash capability on mobile rear camera
@@ -354,7 +359,7 @@ els.btnCloseCamera.addEventListener('click', () => {
   stopCamera();
   if (state.image) {
     els.sheetCanvas.hidden = false;
-    els.btnRetakeFloat.hidden = false;
+    els.photoActionFloat.hidden = false;
   } else {
     els.dropPlaceholder.hidden = false;
   }
@@ -379,71 +384,91 @@ els.btnToggleTorch.addEventListener('click', async () => {
 
 els.btnCapturePhoto.addEventListener('click', captureFromLiveCamera);
 
-// ==================== IMAGE LOADING ====================
-function loadImageFromSrc(src, label = '') {
-  stopCamera();
-  const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.onload = () => {
-    state.image = img;
+// ==================== IMAGE LOADING & AUTO-ORIENTATION ====================
+function applyPreparedSource(canvasSource, label = '', orientInfo = null) {
+  const readyImg = new Image();
+  readyImg.onload = () => {
+    state.image = readyImg;
     state.results = null;
     els.dropPlaceholder.hidden = true;
     els.sheetCanvas.hidden = false;
-    els.btnRetakeFloat.hidden = false;
+    els.photoActionFloat.hidden = false;
     els.btnScanNow.disabled = false;
     els.btnAutoDetect.disabled = false;
     els.btnResetCorners.disabled = false;
     els.btnSaveToRekap.disabled = true;
 
-    // Fit canvas dimensions cleanly
     const maxW = 920;
-    const scale = Math.min(1, maxW / img.naturalWidth);
-    els.sheetCanvas.width = Math.round(img.naturalWidth * scale);
-    els.sheetCanvas.height = Math.round(img.naturalHeight * scale);
+    const scale = Math.min(1, maxW / readyImg.naturalWidth);
+    els.sheetCanvas.width = Math.round(readyImg.naturalWidth * scale);
+    els.sheetCanvas.height = Math.round(readyImg.naturalHeight * scale);
+
+    state.quads = autoDetectTableQuads(readyImg);
 
     if (label === 'sample') {
-      // Run the REAL auto-detector even on the sample sheet!
-      state.quads = autoDetectTableQuads(img);
       els.inpNama.value = 'INTAN ZALIANTY';
       els.inpKelas.value = 'XII 1';
       els.inpMapel.value = 'Ekonomi';
       els.inpNoPeserta.value = '12-018';
       showToast('Contoh lembar jawaban dimuat & tabel terdeteksi otomatis!');
-    } else {
-      state.quads = autoDetectTableQuads(img);
     }
 
     drawCanvas();
     renderResults();
 
-    // Auto-scan immediately after camera or gallery selection!
-    if (
-      (label === 'camera-live' || label === 'camera-native' || label === 'gallery') &&
-      els.chkAutoScanAfterCapture.checked
-    ) {
+    const autoTrigger =
+      (label === 'camera-live' || label === 'camera-native' || label === 'gallery' || label === 'rotate') &&
+      (label === 'rotate' || els.chkAutoScanAfterCapture.checked);
+
+    if (autoTrigger) {
       if (state.mode === 'offline') {
         runOfflineScan(false);
+        const rotMsg =
+          orientInfo && (orientInfo.appliedRotation !== 0 || Math.abs(orientInfo.appliedTilt) >= 1)
+            ? ` (Diluruskan otomatis)`
+            : '';
         if (state.quads._detected) {
           const ralatCount = state.results.filter((q) => q.cancelled.length > 0).length;
-          showToast(`✓ Tabel terkunci otomatis! (${ralatCount} ralat/coretan terdeteksi)`);
+          showToast(`✓ Tabel terkunci otomatis${rotMsg}! (${ralatCount} ralat/coretan)`);
         } else {
-          showToast('⚠ Tabel kurang jelas/terpotong — geser sudut biru/ungu atau foto lebih datar.');
+          showToast('⚠ Garis tabel kurang jelas — tekan ⟲/⟳ Putar jika terbalik, atau geser sudut.');
         }
       } else {
         runAIScan();
       }
-      if (window.innerWidth <= 768) {
+      if (window.innerWidth <= 768 && label !== 'rotate') {
         setTimeout(() => {
           els.resultsPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }, 250);
       }
     }
   };
-  img.onerror = () => {
+  readyImg.src = canvasSource.toDataURL('image/jpeg', 0.93);
+}
+
+function loadImageFromSrc(src, label = '') {
+  stopCamera();
+  const rawImg = new Image();
+  rawImg.crossOrigin = 'anonymous';
+  rawImg.onload = () => {
+    // Automatically fix 90/180/270 sideways phone photos & crooked angles!
+    const oriented = autoOrientSheetToCanvas(rawImg);
+    applyPreparedSource(oriented.canvas, label, oriented);
+  };
+  rawImg.onerror = () => {
     showToast('Gagal memuat gambar dari kamera.');
   };
-  img.src = src;
+  rawImg.src = src;
 }
+
+function rotateCurrentPhoto(degCW) {
+  if (!state.image) return;
+  const rotCanvas = rotateSourceToCanvas(state.image, degCW);
+  applyPreparedSource(rotCanvas, 'rotate', null);
+}
+
+els.btnRotLeft?.addEventListener('click', () => rotateCurrentPhoto(270));
+els.btnRotRight?.addEventListener('click', () => rotateCurrentPhoto(90));
 
 els.nativeCamInput.addEventListener('change', (e) => {
   const file = e.target.files?.[0];

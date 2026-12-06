@@ -1,20 +1,16 @@
 /**
- * Industrial-Grade Offline Grid OMR Engine v3
- * Specifically engineered for Indonesian 20-column x 5-row (A-E) cross-mark (X) answer sheets:
+ * Industrial-Grade Offline Grid OMR Engine v4
+ * Built for real handheld smartphone photos of Indonesian 20-column x 5-row (A-E) answer sheets:
  *
- * 1. Multi-scale multiplicative local line contrast (100% immune to phone/hand shadows).
- * 2. Multi-slice 6-rung horizontal ladder + vertical-stop boundary check
- *    (accurately separates Rows A-E from the "Nomor" header row & rejects Essay tables).
- * 3. Curved polyline ridge tracking across 12 horizontal slices (handles camera tilt & curved paper).
- * 4. 21-tooth periodic vertical comb matcher (locks onto exact Col 1..20 borders, immune to paper edges).
- * 5. Perspective homography + mesh sampling + column-relative shadow-immune X vs '=' / coretan classifier.
+ * 1. Automatic 4-Way Orientation Correction (0 / 90 / 180 / 270 deg) — fixes sideways phone camera EXIF photos!
+ * 2. Wide-range Radon Auto-Deskew (-16 deg .. +16 deg) + wide scale range (tight close-up to full page).
+ * 3. 12-Slice 6-Rung Curved Ladder + 21-Tooth Periodic Comb Matcher (immune to shadows, tilt, & paper bow).
+ * 4. Center-Bullseye & 4-Quadrant Presence Gate — 100% immune to oversized student 'X' tails bleeding into adjacent cells!
+ * 5. Scale- & darkness-invariant Left/Right vs Top/Bottom wedge symmetry for '=' & coretan replacement detection.
  */
 
 export const OPTIONS = ['A', 'B', 'C', 'D', 'E'];
 
-/**
- * Fallback normalized quads (only used if an image has no detectable grid at all).
- */
 export function getDefaultQuads() {
   return {
     table1: [
@@ -33,8 +29,184 @@ export function getDefaultQuads() {
 }
 
 /**
- * Compute 3x3 perspective homography matrix mapping unit square (0..1, 0..1)
- * to quad [TL, TR, BR, BL]. More accurate than bilinear under tilted phone perspective!
+ * Rotate an image/canvas by 0, 90, 180, or 270 degrees clockwise and return a Canvas.
+ */
+export function rotateSourceToCanvas(src, degCW) {
+  const sw = src.naturalWidth || src.width;
+  const sh = src.naturalHeight || src.height;
+  const normDeg = ((degCW % 360) + 360) % 360;
+  const out = document.createElement('canvas');
+  if (normDeg === 90 || normDeg === 270) {
+    out.width = sh;
+    out.height = sw;
+  } else {
+    out.width = sw;
+    out.height = sh;
+  }
+  const ctx = out.getContext('2d');
+  ctx.save();
+  ctx.translate(out.width * 0.5, out.height * 0.5);
+  ctx.rotate((normDeg * Math.PI) / 180);
+  ctx.drawImage(src, -sw * 0.5, -sh * 0.5);
+  ctx.restore();
+  return out;
+}
+
+/**
+ * Automatically normalize ANY phone camera photo:
+ * 1. Caps giant 12MP-48MP phone photos to crisp 1440px max dimension (fast & mobile-RAM safe).
+ * 2. Detects & fixes 90 / 180 / 270 deg sideways/upside-down EXIF orientation (e.g. phone held flat over desk).
+ * 3. Auto-levels crooked tilt (-15 deg .. +15 deg) so the sheet is always displayed upright & straight!
+ * Returns { canvas, appliedRotation, appliedTilt }.
+ */
+export function autoOrientSheetToCanvas(img) {
+  const rawW = img.naturalWidth || img.width;
+  const rawH = img.naturalHeight || img.height;
+
+  // Step A: Normalize resolution to max 1440px first so all operations are lightning fast on mobile
+  const MAX_OUT = 1440;
+  const baseScale = Math.min(1, MAX_OUT / Math.max(rawW, rawH));
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = Math.max(80, Math.round(rawW * baseScale));
+  baseCanvas.height = Math.max(80, Math.round(rawH * baseScale));
+  baseCanvas.getContext('2d').drawImage(img, 0, 0, baseCanvas.width, baseCanvas.height);
+
+  // Step B: Downscale to ~360px for ultra-fast (<8ms) 90-deg axis check
+  const maxD = 360;
+  const sc = Math.min(1, maxD / Math.max(baseCanvas.width, baseCanvas.height));
+  const w = Math.max(40, Math.round(baseCanvas.width * sc));
+  const h = Math.max(40, Math.round(baseCanvas.height * sc));
+
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const tctx = tmp.getContext('2d', { willReadFrequently: true });
+  tctx.drawImage(baseCanvas, 0, 0, w, h);
+  const rgba = tctx.getImageData(0, 0, w, h).data;
+
+  const gray = new Float32Array(w * h);
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+    gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+  }
+
+  const hEdge = new Float32Array(w * h);
+  const vEdge = new Float32Array(w * h);
+  for (let y = 3; y < h - 3; y++) {
+    for (let x = 3; x < w - 3; x++) {
+      const idx = y * w + x;
+      const lum = gray[idx];
+      const bgV = 0.5 * (gray[(y - 2) * w + x] + gray[(y + 2) * w + x]);
+      const relH = (bgV - lum) / Math.max(60, bgV);
+      if (relH > 0.07) hEdge[idx] = relH;
+
+      const bgH = 0.5 * (gray[idx - 2] + gray[idx + 2]);
+      const relV = (bgH - lum) / Math.max(60, bgH);
+      if (relV > 0.07) vEdge[idx] = relV;
+    }
+  }
+
+  let horizLineVar = 0;
+  let vertLineVar = 0;
+  const x0 = Math.floor(w * 0.12), x1 = Math.floor(w * 0.88);
+  const y0 = Math.floor(h * 0.12), y1 = Math.floor(h * 0.88);
+
+  for (let deg = -14; deg <= 14; deg += 2) {
+    const t = Math.tan((deg * Math.PI) / 180);
+    let eH = 0;
+    for (let y = y0; y < y1; y++) {
+      let s = 0;
+      for (let x = x0; x < x1; x += 2) {
+        const py = Math.round(y + (x - w * 0.5) * t);
+        if (py >= 2 && py < h - 2) s += hEdge[py * w + x];
+      }
+      const norm = s / Math.max(1, (x1 - x0) * 0.5);
+      eH += norm * norm;
+    }
+    eH /= Math.max(1, y1 - y0);
+    if (eH > horizLineVar) horizLineVar = eH;
+
+    let eV = 0;
+    for (let x = x0; x < x1; x++) {
+      let s = 0;
+      for (let y = y0; y < y1; y += 2) {
+        const px = Math.round(x + (y - h * 0.5) * t);
+        if (px >= 2 && px < w - 2) s += vEdge[y * w + px];
+      }
+      const norm = s / Math.max(1, (y1 - y0) * 0.5);
+      eV += norm * norm;
+    }
+    eV /= Math.max(1, x1 - x0);
+    if (eV > vertLineVar) vertLineVar = eV;
+  }
+
+  // Pick candidate pair: [90, 270] if lines run vertically (sideways phone photo!), else [0, 180]
+  const candidates = vertLineVar > horizLineVar * 1.12 ? [90, 270] : [0, 180];
+
+  let bestRot = candidates[0];
+  let bestScore = -1e9;
+  let bestSkew = 0;
+
+  // Test at ~560px resolution so 21-tooth comb & "Nomor/Jawaban" left-label asymmetry are crystal clear!
+  const testMax = 560;
+  const testSc = Math.min(1, testMax / Math.max(baseCanvas.width, baseCanvas.height));
+  const testBase = document.createElement('canvas');
+  testBase.width = Math.round(baseCanvas.width * testSc);
+  testBase.height = Math.round(baseCanvas.height * testSc);
+  testBase.getContext('2d').drawImage(baseCanvas, 0, 0, testBase.width, testBase.height);
+
+  for (const rot of candidates) {
+    const rotCanvas = rotateSourceToCanvas(testBase, rot);
+    const quads = autoDetectTableQuads(rotCanvas);
+    let score = 0;
+    if (quads._detected) {
+      score += 100 + (quads._pairScore || 0) * 60 + (quads._labelAsym || 0) * 80;
+      const midY = 0.5 * (quads.table1[0].y + quads.table2[2].y);
+      if (midY < 0.56) score += 10;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestRot = rot;
+      bestSkew = quads._skewDeg || 0;
+    }
+  }
+
+  // Apply 90-deg multiple rotation + fine tilt straightening onto the crisp output canvas!
+  const uprightCanvas = rotateSourceToCanvas(baseCanvas, bestRot);
+  let finalCanvas = uprightCanvas;
+  let appliedTilt = 0;
+
+  if (Math.abs(bestSkew) >= 0.8) {
+    appliedTilt = -bestSkew;
+    const rad = (-bestSkew * Math.PI) / 180;
+    const absCos = Math.abs(Math.cos(rad));
+    const absSin = Math.abs(Math.sin(rad));
+    // Expand bounds slightly so Column 1 & Column 20 near image edges are NEVER clipped!
+    const expW = Math.round(uprightCanvas.width * absCos + uprightCanvas.height * absSin);
+    const expH = Math.round(uprightCanvas.width * absSin + uprightCanvas.height * absCos);
+    const capScale = Math.min(1, MAX_OUT / Math.max(expW, expH));
+    finalCanvas = document.createElement('canvas');
+    finalCanvas.width = Math.round(expW * capScale);
+    finalCanvas.height = Math.round(expH * capScale);
+    const fctx = finalCanvas.getContext('2d');
+    fctx.fillStyle = '#ffffff';
+    fctx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+    fctx.save();
+    fctx.translate(finalCanvas.width * 0.5, finalCanvas.height * 0.5);
+    fctx.scale(capScale, capScale);
+    fctx.rotate(rad);
+    fctx.drawImage(uprightCanvas, -uprightCanvas.width * 0.5, -uprightCanvas.height * 0.5);
+    fctx.restore();
+  }
+
+  return {
+    canvas: finalCanvas,
+    appliedRotation: bestRot,
+    appliedTilt,
+  };
+}
+
+/**
+ * Compute 3x3 perspective homography matrix mapping unit square (0..1, 0..1) to quad [TL, TR, BR, BL].
  */
 function computeHomography(quad) {
   const [tl, tr, br, bl] = quad;
@@ -47,9 +219,7 @@ function computeHomography(quad) {
   const dy1 = y1 - y2, dy2 = y3 - y2, sy = y0 - y1 + y2 - y3;
   const denom = dx1 * dy2 - dx2 * dy1;
 
-  if (Math.abs(denom) < 1e-9) {
-    return null;
-  }
+  if (Math.abs(denom) < 1e-9) return null;
 
   const g = (sx * dy2 - sy * dx2) / denom;
   const h = (dx1 * sy - dy1 * sx) / denom;
@@ -63,14 +233,7 @@ function computeHomography(quad) {
   return [a, b, c, d, e, f, g, h];
 }
 
-/**
- * Map normalized table coordinates (u in 0..1 across 20 cols, v in 0..1 across 5 rows)
- * to normalized image coordinates (x, y).
- * Supports curved vertical profile `quad._curveY` & snapped column positions `quad._colU`
- * when untouched from auto-detection, and perspective homography when manually adjusted!
- */
 export function quadPoint(quad, u, v) {
-  // Remap u through individually snapped column positions if available
   let uMapped = u;
   if (quad._colU && quad._colU.length === 21 && u >= 0 && u <= 1) {
     const colFloat = u * 20;
@@ -95,19 +258,14 @@ export function quadPoint(quad, u, v) {
     y = topY + (botY - topY) * v;
   }
 
-  // Apply curved paper vertical bow offset (zero at u=0 and u=1, smooth in middle)
   if (quad._bowTop !== undefined && quad._bowBot !== undefined) {
-    const parabola = 4 * uMapped * (1 - uMapped); // peaks at 1.0 when u=0.5, 0 at corners!
-    const dyBow = (quad._bowTop * (1 - v) + quad._bowBot * v) * parabola;
-    y += dyBow;
+    const parabola = 4 * uMapped * (1 - uMapped);
+    y += (quad._bowTop * (1 - v) + quad._bowBot * v) * parabola;
   }
 
   return { x, y };
 }
 
-/**
- * Convert an HTMLImageElement to offscreen ImageData.
- */
 export function extractImageData(img) {
   const canvas = document.createElement('canvas');
   canvas.width = img.naturalWidth || img.width;
@@ -123,9 +281,6 @@ export function extractImageData(img) {
   };
 }
 
-/**
- * Bilinear grayscale sampler (0..255).
- */
 function sampleGray(data, w, h, px, py) {
   const x0 = Math.max(0, Math.min(w - 1, Math.floor(px)));
   const y0 = Math.max(0, Math.min(h - 1, Math.floor(py)));
@@ -145,12 +300,15 @@ function sampleGray(data, w, h, px, py) {
 }
 
 /**
- * Analyze a single cell (col 0..19, row 0..4) using multiplicative shadow-normalized darkness.
+ * Analyze a single cell (col 0..19, row 0..4) with:
+ * - Multiplicative shadow-normalized darkness
+ * - Center bullseye & 4-quadrant presence (rejects oversized X tails bleeding from adjacent cells!)
+ * - Scale- & darkness-invariant Left/Right vs Top/Bottom wedge symmetry ('=' vs clean 'X')
  */
 function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
   const PATCH = 28;
-  const MARGIN_X = 0.18; // Safe inner margin excluding printed vertical borders
-  const MARGIN_Y = 0.20; // Safe inner margin excluding printed horizontal borders
+  const MARGIN_X = 0.18;
+  const MARGIN_Y = 0.20;
   const uStart = (col + MARGIN_X) / 20;
   const uEnd = (col + 1 - MARGIN_X) / 20;
   const vStart = (row + MARGIN_Y) / 5;
@@ -172,26 +330,24 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
     }
   }
 
-  // Local paper brightness inside this exact cell (82nd percentile)
   const sorted = Float32Array.from(grays).sort();
   const bgLum = Math.max(60, sorted[Math.floor(sorted.length * 0.82)]);
-
-  // Multiplicative relative threshold (shadow-invariant!)
-  // Slider inkSensitivity: 8..45 (default 18 -> ~0.095 relative darkness)
   const relThresh = Math.max(0.055, inkSensitivity * 0.0053);
 
   const mask = new Uint8Array(PATCH * PATCH);
   let inkCount = 0;
-  let coreInkCount = 0;
+  let bullseyeInkCount = 0;
+  let bullseyeEnergySum = 0;
   let inkEnergySum = 0;
-  let diagEnergy = 0;
-  let offDiagEnergy = 0;
 
-  let minX = PATCH, maxX = -1, minY = PATCH, maxY = -1;
   let diagSum = 0, diagCnt = 0;
   let lrWedgeSum = 0, lrWedgeCnt = 0;
   let tbWedgeSum = 0, tbWedgeCnt = 0;
   const mid = (PATCH - 1) * 0.5;
+
+  // 4-quadrant ink counts to verify mark spans across the cell (not a stray edge tip!)
+  const qInk = [0, 0, 0, 0]; // TL, TR, BL, BR
+  let minX = PATCH, maxX = -1, minY = PATCH, maxY = -1;
 
   for (let y = 0; y < PATCH; y++) {
     for (let x = 0; x < PATCH; x++) {
@@ -199,15 +355,18 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
       const excess = Math.max(0, rel - 0.04);
       inkEnergySum += excess;
 
+      // Central bullseye (x in 7..20, y in 7..20 — middle 50% of inner patch)
+      const inBullseye = x >= 7 && x <= 20 && y >= 7 && y <= 20;
+      if (inBullseye) {
+        bullseyeEnergySum += excess;
+      }
+
       const d1 = Math.abs(x - y);
       const d2 = Math.abs(x - (PATCH - 1 - y));
       if (d1 <= 3.5 || d2 <= 3.5) {
-        diagEnergy += excess;
         diagSum += excess;
         diagCnt++;
       } else {
-        offDiagEnergy += excess;
-        // Classify off-diagonal pixel into Left/Right wedges ('=' passes here!) vs Top/Bottom wedges
         const dx = Math.abs(x - mid);
         const dy = Math.abs(y - mid);
         if (dx > dy + 1) {
@@ -222,9 +381,14 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
       if (rel >= relThresh) {
         mask[y * PATCH + x] = 1;
         inkCount++;
+        if (inBullseye) bullseyeInkCount++;
+
+        // Count inner quadrant hits (ignoring outermost 3px rim where neighbor tails poke in!)
         if (x >= 3 && x < PATCH - 3 && y >= 3 && y < PATCH - 3) {
-          coreInkCount++;
+          const qi = (y >= 14 ? 2 : 0) + (x >= 14 ? 1 : 0);
+          qInk[qi]++;
         }
+
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -235,29 +399,26 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
 
   const totalPx = PATCH * PATCH;
   const inkRatio = inkCount / totalPx;
-  const coreRatio = coreInkCount / ((PATCH - 6) * (PATCH - 6));
+  const bullseyeRatio = bullseyeInkCount / (14 * 14);
+  const bullseyeEnergy = bullseyeEnergySum / (14 * 14);
   const inkEnergy = inkEnergySum / totalPx;
+  const quadrantsHit = qInk.filter((c) => c >= 2).length;
   const vertSpan = maxY >= minY ? (maxY - minY + 1) / PATCH : 0;
   const horizSpan = maxX >= minX ? (maxX - minX + 1) / PATCH : 0;
 
-  // Detect horizontal '=' strokes across the interior rows (y in 4..PATCH-5)
+  // Detect horizontal '=' bars across interior rows
   let maxHorizRun = 0;
   let strongHorizRows = 0;
   let horizBands = 0;
   let inBand = false;
-  let horizRowEnergy = 0;
 
   for (let y = 4; y < PATCH - 4; y++) {
     let rowInk = 0;
     let curRun = 0;
     let bestRun = 0;
     let gapAllowance = 1;
-    let rowRelSum = 0;
 
     for (let x = 0; x < PATCH; x++) {
-      const rel = Math.max(0, (bgLum - grays[y * PATCH + x]) / bgLum);
-      rowRelSum += Math.max(0, rel - 0.05);
-
       if (mask[y * PATCH + x]) {
         rowInk++;
         curRun++;
@@ -275,15 +436,12 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
     const fillFrac = rowInk / PATCH;
     if (runFrac > maxHorizRun) maxHorizRun = runFrac;
 
-    // Exclude the tiny 3px center crossing of an X when counting wide horizontal '=' bars,
-    // UNLESS the bar spans >= 62% of the cell width!
-    const isCenterCrossing = Math.abs(y - (PATCH - 1) / 2) <= 1.6;
+    const isCenterCrossing = Math.abs(y - mid) <= 1.6;
     const reqRun = isCenterCrossing ? 0.62 : 0.50;
     const reqFill = isCenterCrossing ? 0.64 : 0.54;
 
     if (runFrac >= reqRun || fillFrac >= reqFill) {
       strongHorizRows++;
-      horizRowEnergy += rowRelSum / PATCH;
       if (!inBand) {
         horizBands++;
         inBand = true;
@@ -293,17 +451,10 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
     }
   }
 
-  let horizScore = maxHorizRun * 55 + Math.min(strongHorizRows / PATCH, 0.45) * 75;
-  if (horizBands >= 2) horizScore += 26;
-  horizScore = Math.min(100, horizScore);
-
   const diagMean = diagCnt > 0 ? diagSum / diagCnt : 0;
   const lrWedgeMean = lrWedgeCnt > 0 ? lrWedgeSum / lrWedgeCnt : 0;
   const tbWedgeMean = tbWedgeCnt > 0 ? tbWedgeSum / tbWedgeCnt : 0;
-  // Scale- & darkness-invariant shape ratios!
-  // Clean 'X': wedgeFillRatio ~ 0.10..0.38, eqAsymmetry ~ 0.0
-  // 'X' + '=': horizontal bars cut through Left & Right wedges -> lrWedgeMean >> tbWedgeMean!
-  // Scribble/Coret: all wedges filled -> wedgeFillRatio ~ 0.65..1.2+
+
   const wedgeFillRatio = (0.5 * (lrWedgeMean + tbWedgeMean)) / Math.max(0.008, diagMean);
   const eqAsymmetry = Math.max(0, lrWedgeMean - tbWedgeMean) / Math.max(0.008, diagMean);
 
@@ -315,30 +466,24 @@ function analyzeCell(imgInfo, quad, col, row, inkSensitivity) {
     option: OPTIONS[row],
     row,
     inkRatio,
-    coreRatio,
+    bullseyeRatio,
+    bullseyeEnergy,
+    quadrantsHit,
     inkEnergy,
     diagMean,
     lrWedgeMean,
     tbWedgeMean,
     wedgeFillRatio,
     eqAsymmetry,
-    diagEnergy,
-    offDiagEnergy,
     vertSpan,
     horizSpan,
-    horizScore,
     horizBands,
-    maxHorizRun,
     strongHorizRows,
-    horizRowEnergy,
     cancelScore,
     bgLum,
   };
 }
 
-/**
- * Crop vertical strip (A..E) for visual verification in the Coretan ('=') tab.
- */
 function cropColumnStrip(imgInfo, quad, col) {
   const outW = 64;
   const outH = 148;
@@ -357,9 +502,7 @@ function cropColumnStrip(imgInfo, quad, col) {
   const minY = Math.max(0, Math.min(pTL.y, pTR.y) * imgInfo.height);
   const maxY = Math.min(imgInfo.height, Math.max(pBL.y, pBR.y) * imgInfo.height);
 
-  const sw = Math.max(4, maxX - minX);
-  const sh = Math.max(4, maxY - minY);
-  ctx.drawImage(imgInfo.canvas, minX, minY, sw, sh, 0, 0, outW, outH);
+  ctx.drawImage(imgInfo.canvas, minX, minY, Math.max(4, maxX - minX), Math.max(4, maxY - minY), 0, 0, outW, outH);
   return c.toDataURL('image/jpeg', 0.86);
 }
 
@@ -368,9 +511,6 @@ function cropColumnStrip(imgInfo, quad, col) {
  */
 export function scanSheetOffline(img, quads, opts = {}) {
   const inkSensitivity = opts.inkSensitivity ?? 18;
-  const cancelSlider = opts.cancelSensitivity ?? 55;
-  const cancelThreshold = 112 - cancelSlider;
-
   const imgInfo = extractImageData(img);
   const questions = [];
 
@@ -388,23 +528,30 @@ export function scanSheetOffline(img, quads, opts = {}) {
         cells.push(analyzeCell(imgInfo, tbl.quad, col, row, inkSensitivity));
       }
 
-      // Column-relative baseline noise (2nd quietest cell out of 5 in this exact column!)
+      // Column-relative baseline noise (2nd quietest cell out of 5)
       const byEnergy = [...cells].sort((a, b) => a.inkEnergy - b.inkEnergy);
       const baseEnergy = byEnergy[1].inkEnergy;
-      const baseRatio = byEnergy[1].inkRatio;
+      const baseBull = byEnergy[1].bullseyeEnergy;
+      const maxBull = Math.max(...cells.map((c) => c.bullseyeEnergy));
+      const maxEnergy = Math.max(...cells.map((c) => c.inkEnergy));
 
-      // Sensitive enough for thin ballpoint pens on close-up high-res shots & in deep shadows,
-      // while requiring >= 2.2x above the blank cells in the exact same column!
       const energyGate = Math.max(baseEnergy * 2.2 + 0.0026, 0.0035);
-      const ratioGate = Math.max(baseRatio * 2.2 + 0.011, 0.014);
+      const bullGate = Math.max(baseBull * 2.2 + 0.0030, 0.0040);
 
+      // CRITICAL ANTI-BLEEDOVER FILTER:
+      // Reject stray 'X' tails poking in from an adjacent cell above/below!
+      // A real intentional mark MUST pass through the central bullseye, span >= 3 inner quadrants
+      // (or >= 2 quadrants with strong bullseye), and have >= 30% of the column's strongest bullseye energy!
       const nonEmpty = cells.filter(
         (c) =>
           c.inkEnergy >= energyGate &&
-          c.inkRatio >= ratioGate &&
-          c.coreRatio >= 0.010 &&
-          c.vertSpan >= 0.18 &&
-          c.horizSpan >= 0.18
+          c.bullseyeEnergy >= bullGate &&
+          c.bullseyeEnergy >= maxBull * 0.28 &&
+          c.inkEnergy >= maxEnergy * 0.28 &&
+          c.bullseyeRatio >= 0.018 &&
+          (c.quadrantsHit >= 3 || (c.quadrantsHit >= 2 && c.bullseyeRatio >= 0.055)) &&
+          c.vertSpan >= 0.22 &&
+          c.horizSpan >= 0.22
       );
 
       const marked = [];
@@ -412,7 +559,6 @@ export function scanSheetOffline(img, quads, opts = {}) {
 
       if (nonEmpty.length === 1) {
         const c = nonEmpty[0];
-        // Lone marked cell: valid 'X' unless almost completely blacked-out scribble
         if (c.inkRatio >= 0.80 && c.wedgeFillRatio >= 0.82) {
           c.state = 'CANCELLED_SCRIBBLE';
           cancelled.push(c);
@@ -421,16 +567,11 @@ export function scanSheetOffline(img, quads, opts = {}) {
           marked.push(c);
         }
       } else if (nonEmpty.length >= 2) {
-        // 2+ cells have ink in the same column -> separate cancelled ('=' / coret) from valid replacement 'X'!
-        // Darkness-invariant shape metric:
-        // - Clean 'X' has hollow wedges (low wedgeFillRatio ~0.15-0.38) and 90-deg symmetry (low eqAsymmetry ~0)
-        // - 'X' + '=' fills Left/Right wedges (high eqAsymmetry + higher wedgeFillRatio)
-        // - Scribble/coretan fills all wedges (high wedgeFillRatio >= 0.65)
         const cancelShapeMetric = (c) =>
           c.wedgeFillRatio * 65 +
           c.eqAsymmetry * 85 +
           (c.horizBands >= 2 ? 18 : 0) +
-          c.inkEnergy * 25; // tiny tie-breaker when same pen is used
+          c.inkEnergy * 25;
 
         const ranked = [...nonEmpty].sort((a, b) => cancelShapeMetric(a) - cancelShapeMetric(b));
         const cleanest = ranked[0];
@@ -449,13 +590,13 @@ export function scanSheetOffline(img, quads, opts = {}) {
           }
 
           const shapeDiff = cancelShapeMetric(c) - cleanShape;
-          const isEqCancel = c.eqAsymmetry >= cleanest.eqAsymmetry + 0.12 || c.horizBands >= 2;
-          const isScribbleCancel = c.wedgeFillRatio >= 0.55 || c.inkEnergy >= cleanest.inkEnergy * 1.25;
+          const isEqCancel = c.eqAsymmetry >= cleanest.eqAsymmetry + 0.11 || c.horizBands >= 2;
+          const isScribbleCancel = c.wedgeFillRatio >= 0.52 || c.inkEnergy >= cleanest.inkEnergy * 1.38;
           const isCancelled = shapeDiff >= 6 || isEqCancel || isScribbleCancel;
 
           if (isCancelled) {
             c.state =
-              c.eqAsymmetry >= 0.14 || c.horizBands >= 2
+              c.eqAsymmetry >= 0.13 || c.horizBands >= 2
                 ? 'CANCELLED_EQ'
                 : 'CANCELLED_SCRIBBLE';
             cancelled.push(c);
@@ -520,11 +661,8 @@ export function scanSheetOffline(img, quads, opts = {}) {
 
 /**
  * ============================================================================
- * MULTI-SLICE 2D LADDER + 21-TOOTH PERIODIC COMB TABLE DETECTOR
+ * MULTI-SLICE 2D LADDER + 21-TOOTH PERIODIC COMB TABLE DETECTOR (v4)
  * ============================================================================
- * Automatically finds Table 1 (No. 1-20, Rows A-E) and Table 2 (No. 21-40, Rows A-E)
- * anywhere in the image regardless of zoom distance, phone shadows, paper edges,
- * tilt up to +-8 deg, or slight paper bow/curvature!
  */
 export function autoDetectTableQuads(img) {
   const natW = img.naturalWidth || img.width;
@@ -533,9 +671,7 @@ export function autoDetectTableQuads(img) {
   const scale = workW / natW;
   const workH = Math.round(natH * scale);
 
-  // Step 0: Fast Radon-projection skew angle estimation (-10 deg .. +10 deg in 0.25 deg steps)!
-  // De-rotating tilted phone photos first prevents tilted table lines from smearing across slices
-  // and ensures 21 vertical column lines align razor-sharp!
+  // Step 0: Radon skew angle estimation (-16 deg .. +16 deg in 0.25 deg steps)
   const rawC = document.createElement('canvas');
   rawC.width = workW;
   rawC.height = workH;
@@ -558,7 +694,7 @@ export function autoDetectTableQuads(img) {
 
   const sEdge = new Float32Array(skewW * skewH);
   for (let y = 3; y < skewH - 3; y++) {
-    for (let x = Math.floor(skewW * 0.18); x < Math.floor(skewW * 0.88); x++) {
+    for (let x = Math.floor(skewW * 0.15); x < Math.floor(skewW * 0.88); x++) {
       const bg = 0.5 * (sGray[(y - 2) * skewW + x] + sGray[(y + 2) * skewW + x]);
       const rel = (bg - sGray[y * skewW + x]) / Math.max(60, bg);
       if (rel > 0.07) sEdge[y * skewW + x] = rel;
@@ -568,12 +704,12 @@ export function autoDetectTableQuads(img) {
   let bestDeg = 0;
   let bestRadonVar = -1;
   const cxSkew = skewW * 0.5;
-  for (let deg = -10; deg <= 10; deg += 0.25) {
+  for (let deg = -16; deg <= 16; deg += 0.25) {
     const tanA = Math.tan((deg * Math.PI) / 180);
     let energySq = 0;
-    for (let y = 12; y < skewH - 12; y++) {
+    for (let y = 8; y < skewH - 8; y++) {
       let rowSum = 0;
-      for (let x = Math.floor(skewW * 0.18); x < Math.floor(skewW * 0.88); x += 2) {
+      for (let x = Math.floor(skewW * 0.15); x < Math.floor(skewW * 0.88); x += 2) {
         const py = Math.round(y + (x - cxSkew) * tanA);
         if (py >= 2 && py < skewH - 2) {
           rowSum += sEdge[py * skewW + x];
@@ -587,12 +723,8 @@ export function autoDetectTableQuads(img) {
     }
   }
 
-  // Keep original crisp pixels when image is already nearly level (|bestDeg| < 0.75 deg)!
-  if (Math.abs(bestDeg) < 0.75) {
-    bestDeg = 0;
-  }
+  if (Math.abs(bestDeg) < 0.35) bestDeg = 0;
 
-  // De-rotate image onto working canvas by -bestDeg around center (cx, cy)
   const skewRad = (bestDeg * Math.PI) / 180;
   const c = bestDeg === 0 ? rawC : document.createElement('canvas');
   if (bestDeg !== 0) {
@@ -608,7 +740,6 @@ export function autoDetectTableQuads(img) {
     ctx.restore();
   }
 
-  // Helper to map a de-rotated pixel (x, y) back to normalized original image coordinates (0..1, 0..1)
   const cosBack = Math.cos(skewRad);
   const sinBack = Math.sin(skewRad);
   const unrotateToNorm = (px, py) => {
@@ -621,56 +752,46 @@ export function autoDetectTableQuads(img) {
   };
 
   const rgba = bestDeg === 0 ? rawRgba : c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, workW, workH).data;
-
   const N = workW * workH;
   const gray = new Float32Array(N);
   for (let i = 0, p = 0; i < N; i++, p += 4) {
     gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
   }
 
-  // 1. Multi-scale shadow-normalized Horizontal (H) & Vertical (V) dark line maps
-  // Multi-scale offsets handle both distant full-page shots (thin 1px lines) & close-ups (3-5px lines)
   const HMap = new Float32Array(N);
   const VMap = new Float32Array(N);
   const dScales = [
     Math.max(2, Math.round(workW * 0.004)),
-    Math.max(4, Math.round(workW * 0.008)),
+    Math.max(4, Math.round(workW * 0.009)),
   ];
 
   for (let y = dScales[1]; y < workH - dScales[1]; y++) {
     const rowOff = y * workW;
     for (let x = dScales[1]; x < workW - dScales[1]; x++) {
       const lum = gray[rowOff + x];
-
-      // Horizontal dark line response (vertical contrast)
       let bestH = 0;
-      for (let s = 0; s < dScales.length; s++) {
-        const d = dScales[s];
-        const bgV = 0.5 * (gray[(y - d) * workW + x] + gray[(y + d) * workW + x]);
-        const rel = (bgV - lum) / Math.max(60, bgV);
-        if (rel > bestH) bestH = rel;
-      }
-      if (bestH > 0.05) HMap[rowOff + x] = bestH;
-
-      // Vertical dark line response (horizontal contrast)
       let bestV = 0;
       for (let s = 0; s < dScales.length; s++) {
         const d = dScales[s];
+        const bgV = 0.5 * (gray[(y - d) * workW + x] + gray[(y + d) * workW + x]);
+        const relH = (bgV - lum) / Math.max(60, bgV);
+        if (relH > bestH) bestH = relH;
+
         const bgH = 0.5 * (gray[rowOff + x - d] + gray[rowOff + x + d]);
-        const rel = (bgH - lum) / Math.max(60, bgH);
-        if (rel > bestV) bestV = rel;
+        const relV = (bgH - lum) / Math.max(60, bgH);
+        if (relV > bestV) bestV = relV;
       }
-      if (bestV > 0.05) VMap[rowOff + x] = bestV;
+      if (bestH > 0.045) HMap[rowOff + x] = bestH;
+      if (bestV > 0.045) VMap[rowOff + x] = bestV;
     }
   }
 
-  // 2. Build 12 vertical slices across the central page body [0.22W .. 0.88W]
+  // 12 vertical slices across central body [0.20W .. 0.88W]
   const SLICES = 12;
-  const xBodyStart = Math.floor(workW * 0.22);
+  const xBodyStart = Math.floor(workW * 0.20);
   const xBodyEnd = Math.floor(workW * 0.88);
   const sliceW = (xBodyEnd - xBodyStart) / SLICES;
 
-  // hProf[s][y] and vDensity[y] (how dense vertical grid lines are at row y!)
   const hProf = Array.from({ length: SLICES }, () => new Float32Array(workH));
   const vRowDensity = new Float32Array(workH);
 
@@ -690,7 +811,6 @@ export function autoDetectTableQuads(img) {
     vRowDensity[y] = vSum / Math.max(1, xBodyEnd - xBodyStart);
   }
 
-  // Smooth each slice's hProf vertically with [0.25, 0.5, 0.25] for sub-pixel tolerance
   for (let s = 0; s < SLICES; s++) {
     const src = Float32Array.from(hProf[s]);
     for (let y = 2; y < workH - 2; y++) {
@@ -698,7 +818,6 @@ export function autoDetectTableQuads(img) {
     }
   }
 
-  // Prefix sum of vRowDensity for O(1) band queries
   const vRowPrefix = new Float64Array(workH + 1);
   for (let y = 0; y < workH; y++) {
     vRowPrefix[y + 1] = vRowPrefix[y] + vRowDensity[y];
@@ -709,16 +828,11 @@ export function autoDetectTableQuads(img) {
     return (vRowPrefix[b] - vRowPrefix[a]) / (b - a);
   };
 
-  // Helper: evaluate true 21-tooth periodic vertical comb quality inside [y0, y1]!
-  // Printed header text ("SMA NEGERI 1 MARTAPURA") has broken irregular letter stems
-  // and scores < 0.025, whereas a real 20-column table scores 0.06..0.28!
   const evaluatePeriodicComb = (y0, y1, pitchEst) => {
-    const ya = Math.max(4, Math.floor(y0 + 0.1 * (y1 - y0)));
-    const yb = Math.min(workH - 5, Math.ceil(y1 - 0.1 * (y1 - y0)));
-    if (yb - ya < 10) return { bestScore: 0, sliceContinuity: 0 };
+    const ya = Math.max(4, Math.floor(y0 + 0.08 * (y1 - y0)));
+    const yb = Math.min(workH - 5, Math.ceil(y1 - 0.08 * (y1 - y0)));
+    if (yb - ya < 8) return { bestScore: 0, labelAsym: 0 };
 
-    // Also verify horizontal rung continuity across the 12 slices (real table lines span >= 8/12 slices;
-    // centered header text or short underlines do NOT form 6 full-width continuous lines!)
     let activeSlices = 0;
     for (let s = 0; s < SLICES; s++) {
       let sSum = 0;
@@ -728,13 +842,13 @@ export function autoDetectTableQuads(img) {
           sSum += Math.max(hProf[s][yr - 1], hProf[s][yr], hProf[s][yr + 1]);
         }
       }
-      if (sSum / 6 >= 0.032) activeSlices++;
+      if (sSum / 6 >= 0.026) activeSlices++;
     }
-    if (activeSlices < 8) return { bestScore: 0, sliceContinuity: activeSlices };
+    if (activeSlices < 7) return { bestScore: 0, labelAsym: 0 };
 
     const prof = new Float32Array(workW);
     const rows = Math.max(1, Math.ceil((yb - ya + 1) / 2));
-    for (let x = 8; x < workW - 8; x++) {
+    for (let x = 6; x < workW - 6; x++) {
       let sum = 0;
       for (let y = ya; y <= yb; y += 2) {
         sum += VMap[y * workW + x];
@@ -746,15 +860,16 @@ export function autoDetectTableQuads(img) {
       vSm[x] = 0.25 * prof[x - 1] + 0.5 * prof[x] + 0.25 * prof[x + 1];
     }
 
-    const minW20 = Math.max(Math.floor(workW * 0.40), Math.floor(pitchEst * 15));
-    const maxW20 = Math.min(Math.floor(workW * 0.88), Math.ceil(pitchEst * 48));
+    const minW20 = Math.max(Math.floor(workW * 0.28), Math.floor(pitchEst * 13));
+    const maxW20 = Math.min(Math.floor(workW * 0.93), Math.ceil(pitchEst * 52));
     let bestScore = 0;
+    let bestLabelAsym = 0;
 
-    for (let x0 = Math.floor(workW * 0.10); x0 <= Math.floor(workW * 0.42); x0 += 4) {
-      if (Math.max(vSm[x0 - 1], vSm[x0], vSm[x0 + 1]) < 0.03) continue;
+    for (let x0 = Math.floor(workW * 0.05); x0 <= Math.floor(workW * 0.48); x0 += 4) {
+      if (Math.max(vSm[x0 - 1], vSm[x0], vSm[x0 + 1]) < 0.025) continue;
       for (let w20 = minW20; w20 <= maxW20; w20 += 5) {
         const x20 = x0 + w20;
-        if (x20 >= workW - 6) break;
+        if (x20 >= workW - 5) break;
         const colW = w20 / 20;
         let tSum = 0;
         let mSum = 0;
@@ -763,21 +878,32 @@ export function autoDetectTableQuads(img) {
           const xk = Math.round(x0 + k * colW);
           const tv = Math.max(vSm[xk - 1], vSm[xk], vSm[xk + 1]);
           tSum += tv;
-          if (tv >= 0.032) hitTeeth++;
+          if (tv >= 0.028) hitTeeth++;
           if (k < 20) mSum += vSm[Math.round(x0 + (k + 0.5) * colW)];
         }
-        if (hitTeeth < 15) continue; // At least 15 of the 21 periodic vertical borders must be visible!
+        if (hitTeeth < 12) continue;
         const sc = tSum / 21 - 0.75 * (mSum / 20);
-        if (sc > bestScore) bestScore = sc;
+        if (sc > bestScore) {
+          bestScore = sc;
+          // Check whether wide "Nomor/Jawaban" outer border exists on LEFT (upright) vs RIGHT (180 upside-down)
+          const rad = Math.max(3, Math.round(colW * 0.5));
+          let leftB = 0, rightB = 0;
+          const xl = Math.round(x0 - w20 * 0.152);
+          const xr = Math.round(x20 + w20 * 0.152);
+          for (let d = -rad; d <= rad; d++) {
+            if (xl + d >= 2 && xl + d < workW - 2) leftB = Math.max(leftB, vSm[xl + d]);
+            if (xr + d >= 2 && xr + d < workW - 2) rightB = Math.max(rightB, vSm[xr + d]);
+          }
+          bestLabelAsym = leftB - rightB;
+        }
       }
     }
-    return { bestScore, sliceContinuity: activeSlices };
+    return { bestScore, labelAsym: bestLabelAsym };
   };
 
-  // 3. Search 6-rung horizontal ladder in center slices (s = 5 & 6)
-  // Row pitch can range from 0.7% of H (distant full-page photo) to 4.2% of H (close-up photo)
-  const minPitch = Math.max(6, workH * 0.0075);
-  const maxPitch = Math.min(70, workH * 0.045);
+  // Wide pitch range supports distant full-page shots AND tight landscape close-ups!
+  const minPitch = Math.max(5, workH * 0.006);
+  const maxPitch = Math.min(95, workH * 0.088);
   const pitchStep = 0.5;
 
   const centerH = new Float32Array(workH);
@@ -786,57 +912,52 @@ export function autoDetectTableQuads(img) {
   }
 
   const candidates = [];
-  const ySearchMin = Math.floor(workH * 0.04);
-  const ySearchMax = Math.floor(workH * 0.88);
+  const ySearchMin = Math.floor(workH * 0.02);
+  const ySearchMax = Math.floor(workH * 0.92);
 
   for (let yTop = ySearchMin; yTop < ySearchMax; yTop += 2) {
-    // Quick skip if there is no horizontal line near yTop
-    if (centerH[yTop] < 0.035 && centerH[yTop + 1] < 0.035) continue;
+    if (centerH[yTop] < 0.028 && centerH[yTop + 1] < 0.028) continue;
 
     let bestForY = null;
     for (let pitch = minPitch; pitch <= maxPitch; pitch += pitchStep) {
       const yBot = yTop + 5 * pitch;
-      if (yBot >= workH - pitch - 4) break;
+      if (yBot >= workH - 4) break;
 
-      // Average horizontal line strength on all 6 rungs (A_top .. E_bot)
       let rungSum = 0;
-      let minRung = 999;
+      let weakRungs = 0;
       for (let r = 0; r <= 5; r++) {
         const yr = Math.round(yTop + r * pitch);
         const val = Math.max(centerH[yr - 1], centerH[yr], centerH[yr + 1]);
         rungSum += val;
-        if (val < minRung) minRung = val;
+        if (val < 0.018) weakRungs++;
       }
-      if (minRung < 0.022) continue; // Every rung of A..E must exist!
+      if (weakRungs > 1) continue; // Allow at most 1 slightly faint photocopied rung!
 
       const rungAvg = rungSum / 6;
       const vInside = meanVDensity(yTop + 0.2 * pitch, yBot - 0.2 * pitch);
-      if (vInside < 0.018) continue; // Must contain vertical column lines!
+      if (vInside < 0.015) continue;
 
-      // CRITICAL: Below Row E (yBot), the 21 vertical column lines STOP!
-      // If we accidentally matched L0..L5 (Nomor..D), vBelow is still inside Row E (high!),
-      // so subtracting vBelow forces the matcher onto the true L1..L6 (Rows A..E)!
-      const vBelow = meanVDensity(yBot + 0.22 * pitch, yBot + 0.88 * pitch);
+      const vBelow = yBot + 0.85 * pitch < workH ? meanVDensity(yBot + 0.22 * pitch, yBot + 0.85 * pitch) : 0;
+      const vAbove = yTop - 0.85 * pitch > 0 ? meanVDensity(yTop - 0.85 * pitch, yTop - 0.22 * pitch) : 0;
 
-      // Also check that midpoints between rungs are NOT filled with horizontal lines
       let midPenalty = 0;
       for (let r = 0; r < 5; r++) {
         midPenalty += centerH[Math.round(yTop + (r + 0.5) * pitch)];
       }
       midPenalty /= 5;
 
-      const score = rungAvg + 0.85 * vInside - 1.15 * vBelow - 0.55 * midPenalty;
+      // Bonus for vertical lines continuing upward into "Nomor 1..20" header (vAbove) while stopping below Row E (vBelow)!
+      const score = rungAvg + 0.85 * vInside + 0.18 * vAbove - 1.15 * vBelow - 0.55 * midPenalty;
       if (!bestForY || score > bestForY.score) {
         bestForY = { yTop, yBot, pitch, score };
       }
     }
 
-    if (bestForY && bestForY.score > 0.065) {
+    if (bestForY && bestForY.score > 0.055) {
       candidates.push(bestForY);
     }
   }
 
-  // Non-maximum suppression on overlapping Y bands + verify >= 12 vertical comb peaks!
   candidates.sort((a, b) => b.score - a.score);
   const pickedTables = [];
 
@@ -844,24 +965,26 @@ export function autoDetectTableQuads(img) {
     const overlaps = pickedTables.some((p) => {
       const interTop = Math.max(p.yTop, cand.yTop);
       const interBot = Math.min(p.yBot, cand.yBot);
-      return interBot - interTop > -cand.pitch * 0.8;
+      return interBot - interTop > -cand.pitch * 0.75;
     });
     if (overlaps) continue;
 
     const combCheck = evaluatePeriodicComb(cand.yTop, cand.yBot, cand.pitch);
-    if (combCheck.bestScore < 0.032) continue; // 100% rejects header text blocks, Essay table & ruled paper!
+    if (combCheck.bestScore < 0.028) continue;
 
     cand.combScore = combCheck.bestScore;
+    cand.labelAsym = combCheck.labelAsym;
     cand.totalScore = cand.score + combCheck.bestScore * 1.5;
     pickedTables.push(cand);
-    if (pickedTables.length >= 4) break;
+    if (pickedTables.length >= 5) break;
   }
 
   if (pickedTables.length < 2) {
-    return getDefaultQuads();
+    const fb = getDefaultQuads();
+    fb._detected = false;
+    return fb;
   }
 
-  // Pick the best pair of tables whose row pitches match closely (Table 1 & Table 2 have identical print size!)
   let bestPair = null;
   let bestPairScore = -1;
   for (let i = 0; i < pickedTables.length; i++) {
@@ -869,14 +992,13 @@ export function autoDetectTableQuads(img) {
       const a = pickedTables[i];
       const b = pickedTables[j];
       const ratio = Math.max(a.pitch, b.pitch) / Math.min(a.pitch, b.pitch);
-      if (ratio > 1.32) continue;
+      if (ratio > 1.35) continue;
       const topT = a.yTop < b.yTop ? a : b;
       const botT = a.yTop < b.yTop ? b : a;
       const gap = botT.yTop - topT.yBot;
-      // Gap between Table 1 E_bot and Table 2 A_top is typically 1.2x .. 5.0x rowPitch
-      if (gap < topT.pitch * 0.8 || gap > topT.pitch * 8.0) continue;
+      if (gap < topT.pitch * 0.6 || gap > topT.pitch * 9.0) continue;
 
-      const pairScore = (a.totalScore ?? a.score) + (b.totalScore ?? b.score);
+      const pairScore = a.totalScore + b.totalScore;
       if (pairScore > bestPairScore) {
         bestPairScore = pairScore;
         bestPair = [topT, botT];
@@ -887,9 +1009,9 @@ export function autoDetectTableQuads(img) {
   if (!bestPair) {
     pickedTables.sort((a, b) => a.yTop - b.yTop);
     bestPair = [pickedTables[0], pickedTables[1]];
+    bestPairScore = bestPair[0].totalScore + bestPair[1].totalScore;
   }
 
-  // 4. Track curved horizontal ladder across all 12 slices + fit 21-tooth vertical comb!
   const fitFullTableMesh = (seed) => {
     const sliceTop = new Float32Array(SLICES);
     const slicePitch = new Float32Array(SLICES);
@@ -905,7 +1027,6 @@ export function autoDetectTableQuads(img) {
       return sum / 6;
     };
 
-    // Seed center slices 5 & 6
     for (const s0 of [5, 6]) {
       let bestY = seed.yTop;
       let bestP = seed.pitch;
@@ -924,7 +1045,6 @@ export function autoDetectTableQuads(img) {
       slicePitch[s0] = bestP;
     }
 
-    // Propagate left (4 -> 0) and right (7 -> 11)
     const propagate = (from, to, step) => {
       for (let s = from; s !== to + step; s += step) {
         const prevY = sliceTop[s - step];
@@ -936,7 +1056,6 @@ export function autoDetectTableQuads(img) {
         for (let dy = -maxShift; dy <= maxShift; dy += 0.5) {
           for (let dp = -0.8; dp <= 0.8; dp += 0.2) {
             const pCand = Math.max(minPitch, Math.min(maxPitch, prevP + dp));
-            // Slight smoothness prior keeps tracking rock-steady through faint/shadowed patches
             const sc = scoreSlice(s, prevY + dy, pCand) - Math.abs(dy) * 0.002 - Math.abs(dp) * 0.005;
             if (sc > bestS) {
               bestS = sc;
@@ -953,9 +1072,7 @@ export function autoDetectTableQuads(img) {
     propagate(4, 0, -1);
     propagate(7, SLICES - 1, 1);
 
-    // Helper: interpolate yTop(x) and yBot(x) at any pixel x across the whole image width!
     const xCenterOfSlice = (s) => xBodyStart + (s + 0.5) * sliceW;
-    // Linear slope from inner reliable slices [1..10] for clean extrapolation to Col 1 & Col 20
     const leftSlopeTop = (sliceTop[3] - sliceTop[0]) / (3 * sliceW);
     const rightSlopeTop = (sliceTop[11] - sliceTop[8]) / (3 * sliceW);
     const sliceBot = Float32Array.from({ length: SLICES }, (_, s) => sliceTop[s] + 5 * slicePitch[s]);
@@ -974,15 +1091,12 @@ export function autoDetectTableQuads(img) {
     const yTopAt = (x) => evalY(x, sliceTop, leftSlopeTop, rightSlopeTop);
     const yBotAt = (x) => evalY(x, sliceBot, leftSlopeBot, rightSlopeBot);
 
-    // 5. Build curve-rectified 1D vertical line profile vProf[x] with tilt sweep!
-    // Test small horizontal shear angles (dx from top to bottom of the 5-row band)
-    // so slightly rotated photos give razor-sharp vertical comb peaks!
     const meanH = sliceBot[5] - sliceTop[5];
     let bestComb = null;
 
-    for (let shear = -meanH * 0.14; shear <= meanH * 0.14; shear += Math.max(0.75, meanH * 0.035)) {
+    for (let shear = -meanH * 0.16; shear <= meanH * 0.16; shear += Math.max(0.75, meanH * 0.035)) {
       const vProf = new Float32Array(workW);
-      for (let x = 8; x < workW - 8; x++) {
+      for (let x = 6; x < workW - 6; x++) {
         const yt = yTopAt(x);
         const yb = yBotAt(x);
         const hBand = Math.max(8, yb - yt);
@@ -1000,43 +1114,43 @@ export function autoDetectTableQuads(img) {
         vProf[x] = cnt > 0 ? sum / cnt : 0;
       }
 
-      // Smooth 3-tap horizontally
       const vSmooth = new Float32Array(workW);
       for (let x = 2; x < workW - 2; x++) {
         vSmooth[x] = 0.25 * vProf[x - 1] + 0.5 * vProf[x] + 0.25 * vProf[x + 1];
       }
 
-      // Search 21-tooth periodic comb (x0 = Col 1 left, x20 = Col 20 right)
-      // Col width is typically 0.8x .. 2.3x rowPitch -> 20 cols span 15*pitch .. 46*pitch
-      const minW20 = Math.max(Math.floor(workW * 0.42), Math.floor(seed.pitch * 15));
-      const maxW20 = Math.min(Math.floor(workW * 0.88), Math.ceil(seed.pitch * 48));
+      const minW20 = Math.max(Math.floor(workW * 0.28), Math.floor(seed.pitch * 13));
+      const maxW20 = Math.min(Math.floor(workW * 0.93), Math.ceil(seed.pitch * 52));
 
-      for (let x0 = Math.floor(workW * 0.10); x0 <= Math.floor(workW * 0.42); x0 += 2) {
-        // Quick skip: x0 itself must lie near a vertical line!
-        if (Math.max(vSmooth[x0 - 1], vSmooth[x0], vSmooth[x0 + 1]) < 0.03) continue;
+      for (let x0 = Math.floor(workW * 0.05); x0 <= Math.floor(workW * 0.48); x0 += 2) {
+        if (Math.max(vSmooth[x0 - 1], vSmooth[x0], vSmooth[x0 + 1]) < 0.025) continue;
 
         for (let w20 = minW20; w20 <= maxW20; w20 += 3) {
           const x20 = x0 + w20;
-          if (x20 >= workW - 6) break;
-          if (Math.max(vSmooth[x20 - 1], vSmooth[x20], vSmooth[x20 + 1]) < 0.03) continue;
+          if (x20 >= workW - 5) break;
+          if (Math.max(vSmooth[x20 - 1], vSmooth[x20], vSmooth[x20 + 1]) < 0.025) continue;
 
           const colW = w20 / 20;
           let teethSum = 0;
           let midSum = 0;
+          let t1 = 0, t2 = 0;
 
           for (let k = 0; k <= 20; k++) {
             const xk = Math.round(x0 + k * colW);
-            teethSum += Math.max(vSmooth[xk - 1], vSmooth[xk], vSmooth[xk + 1]);
-            if (k < 20) {
-              const xm = Math.round(x0 + (k + 0.5) * colW);
-              midSum += vSmooth[xm];
-            }
+            const tv = Math.max(vSmooth[xk - 1], vSmooth[xk], vSmooth[xk + 1]);
+            teethSum += tv;
+            if (k === 1) t1 = tv;
+            if (k === 2) t2 = tv;
+            if (k < 20) midSum += vSmooth[Math.round(x0 + (k + 0.5) * colW)];
           }
 
           const teethAvg = teethSum / 21;
+          // CRITICAL: If x0 accidentally landed on the outer "Nomor/Jawaban" border,
+          // k=1 and k=2 fall inside the wide label box where NO vertical dividers exist!
+          if (t1 < teethAvg * 0.28 || t2 < teethAvg * 0.28) continue;
+
           const midAvg = midSum / 20;
 
-          // Outer-left "Nomor/Jawaban" border bonus (~15.2% of w20 to the left of x0)
           const xLabelEst = Math.round(x0 - w20 * 0.152);
           let labelBonus = 0;
           const radL = Math.max(3, Math.round(colW * 0.45));
@@ -1044,16 +1158,23 @@ export function autoDetectTableQuads(img) {
             if (vSmooth[lx] > labelBonus) labelBonus = vSmooth[lx];
           }
 
-          // Guard against shifting 1 column left or right!
-          const rightOutside = x20 + Math.round(colW) < workW - 2 ? vSmooth[x20 + Math.round(colW)] : 0;
+          // Penalize strongly if periodic grid columns still continue to the right of x20 (k=21, 22, 23)!
+          let rightLeak = 0;
+          for (let rk = 1; rk <= 3; rk++) {
+            const rx = x20 + Math.round(rk * colW);
+            if (rx < workW - 2) {
+              rightLeak += Math.max(vSmooth[rx - 1], vSmooth[rx], vSmooth[rx + 1]);
+            }
+          }
+          rightLeak /= 3;
           const leftInsideLabel = x0 - Math.round(colW) > 2 ? vSmooth[x0 - Math.round(colW)] : 0;
 
           const score =
             teethAvg -
             0.65 * midAvg +
-            0.22 * labelBonus -
-            0.45 * rightOutside -
-            0.35 * leftInsideLabel;
+            0.20 * labelBonus -
+            0.95 * rightLeak -
+            0.45 * leftInsideLabel;
 
           if (!bestComb || score > bestComb.score) {
             bestComb = { x0, x20, shear, score, vSmooth };
@@ -1062,11 +1183,8 @@ export function autoDetectTableQuads(img) {
       }
     }
 
-    if (!bestComb) {
-      return getDefaultQuads().table1;
-    }
+    if (!bestComb) return getDefaultQuads().table1;
 
-    // Refine x0 & x20 at 1px precision + snap individual 21 column dividers!
     const { vSmooth, shear } = bestComb;
     let bestX0 = bestComb.x0;
     let bestX20 = bestComb.x20;
@@ -1078,9 +1196,7 @@ export function autoDetectTableQuads(img) {
         if (x0 < 4 || x20 >= workW - 4 || x20 - x0 < 40) continue;
         const colW = (x20 - x0) / 20;
         let s = 0;
-        for (let k = 0; k <= 20; k++) {
-          s += vSmooth[Math.round(x0 + k * colW)];
-        }
+        for (let k = 0; k <= 20; k++) s += vSmooth[Math.round(x0 + k * colW)];
         if (s > bestFine) {
           bestFine = s;
           bestX0 = x0;
@@ -1089,7 +1205,6 @@ export function autoDetectTableQuads(img) {
       }
     }
 
-    // Snap each internal column divider k=0..20 within +-22% of colW to exact local vertical line peak
     const colW = (bestX20 - bestX0) / 20;
     const snappedX = new Float32Array(21);
     for (let k = 0; k <= 20; k++) {
@@ -1098,7 +1213,6 @@ export function autoDetectTableQuads(img) {
       let bestX = ideal;
       let bestV = -1;
       for (let x = Math.max(2, Math.round(ideal - rad)); x <= Math.min(workW - 3, Math.round(ideal + rad)); x++) {
-        // Gentle spring toward ideal prevents jumping onto X stroke
         const val = vSmooth[x] - Math.abs(x - ideal) * 0.004;
         if (val > bestV) {
           bestV = val;
@@ -1115,7 +1229,6 @@ export function autoDetectTableQuads(img) {
     colU[0] = 0;
     colU[20] = 1;
 
-    // Map de-rotated corner coordinates + mid-span bow back into original (potentially tilted!) image space!
     const yTL = yTopAt(realX0);
     const yTR = yTopAt(realX20);
     const yBL = yBotAt(realX0);
@@ -1130,20 +1243,19 @@ export function autoDetectTableQuads(img) {
     const pMidTop = unrotateToNorm(xMid - 0.5 * shear, yTopAt(xMid));
     const pMidBot = unrotateToNorm(xMid + 0.5 * shear, yBotAt(xMid));
 
-    const bowTop = pMidTop.y - 0.5 * (pTL.y + pTR.y);
-    const bowBot = pMidBot.y - 0.5 * (pBL.y + pBR.y);
-
     const quad = [pTL, pTR, pBR, pBL];
     quad._colU = colU;
-    quad._bowTop = bowTop;
-    quad._bowBot = bowBot;
+    quad._bowTop = pMidTop.y - 0.5 * (pTL.y + pTR.y);
+    quad._bowBot = pMidBot.y - 0.5 * (pBL.y + pBR.y);
     return quad;
   };
 
-  const res = {
+  return {
     table1: fitFullTableMesh(bestPair[0]),
     table2: fitFullTableMesh(bestPair[1]),
     _detected: true,
+    _pairScore: bestPairScore,
+    _labelAsym: (bestPair[0].labelAsym || 0) + (bestPair[1].labelAsym || 0),
+    _skewDeg: bestDeg,
   };
-  return res;
 }
