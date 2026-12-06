@@ -454,6 +454,14 @@ code {
   touch-action: none;
 }
 
+#sheetCanvas[hidden],
+#loupeCanvas[hidden],
+.drop-placeholder[hidden],
+.retake-float-btn[hidden],
+.camera-view[hidden] {
+  display: none !important;
+}
+
 #loupeCanvas {
   position: absolute;
   top: 12px;
@@ -1142,6 +1150,8 @@ code {
 .camera-view {
   position: relative;
   width: 100%;
+  flex: 1 1 100%;
+  min-width: 100%;
   min-height: 520px;
   background: #000;
   display: flex;
@@ -1201,12 +1211,13 @@ code {
 }
 
 .guide-box span {
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 4px;
   margin-top: -22px;
   color: #fff;
+  white-space: nowrap;
 }
 
 .guide-box-t1 {
