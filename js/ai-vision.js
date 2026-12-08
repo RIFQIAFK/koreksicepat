@@ -1,165 +1,139 @@
 /**
- * Gemini AI Vision Scanner Module
- * Uses @google/genai Interactions API with structured JSON output
- * to read Indonesian grid answer sheets (X marks, '=' cancellations, scribbles,
- * replacement answers, student metadata, and optional Essay transcription).
+ * AI Vision scanner via Firebase AI Logic (Gemini Developer API backend).
+ * No API key is stored in the app: requests go through the koreksicepat-app Firebase project.
  */
 
-import { GoogleGenAI } from 'https://esm.sh/@google/genai@latest';
+import { initializeApp, getApps } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+import { getAI, getGenerativeModel, GoogleAIBackend } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-ai.js';
 
-/**
- * Convert an HTMLImageElement to a compressed JPEG base64 string (max 1600px)
- * so AI Vision gets crisp detail while staying fast.
- */
-function imageToBase64(img, maxDim = 1600) {
-  let w = img.naturalWidth;
-  let h = img.naturalHeight;
-  if (w > maxDim || h > maxDim) {
-    const scale = maxDim / Math.max(w, h);
-    w = Math.round(w * scale);
-    h = Math.round(h * scale);
-  }
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-  return dataUrl.split(',')[1];
-}
-
-const RESPONSE_SCHEMA = {
-  type: 'object',
-  properties: {
-    student: {
-      type: 'object',
-      properties: {
-        nama: { type: 'string' },
-        kelas: { type: 'string' },
-        mapel: { type: 'string' },
-        no_peserta: { type: 'string' },
-      },
-    },
-    answers: {
-      type: 'array',
-      description: 'Daftar tepat 40 jawaban pilihan ganda dari nomor 1 sampai 40.',
-      items: {
-        type: 'object',
-        properties: {
-          number: { type: 'integer' },
-          final_answer: {
-            type: 'string',
-            description: 'Huruf jawaban akhir yang sah: A, B, C, D, E, atau string kosong "" jika kosong, atau "A/B" jika ganda tanpa coretan.',
-          },
-          cancelled: {
-            type: 'array',
-            description: 'Daftar opsi yang dibatalkan/dicoret (= atau arsir) di nomor ini.',
-            items: {
-              type: 'object',
-              properties: {
-                option: { type: 'string' },
-                type: { type: 'string', description: '"=" jika dicoret garis sama dengan, atau "coret" jika diarsir/dicoret' },
-              },
-            },
-          },
-          status: {
-            type: 'string',
-            description: 'Salah satu dari: OK, CHANGED, MULTIPLE, EMPTY',
-          },
-          note: { type: 'string' },
-        },
-        required: ['number', 'final_answer', 'cancelled', 'status'],
-      },
-    },
-    essay_summary: {
-      type: 'string',
-      description: 'Transkripsi singkat jawaban Bagian B (Essay) jika ada dan diminta.',
-    },
-  },
-  required: ['student', 'answers'],
+const firebaseConfig = {
+  apiKey: 'AIzaSyBiqqKVIH15qcv4OoV6Dm1PEPnninRZpDs',
+  authDomain: 'koreksicepat-app.firebaseapp.com',
+  projectId: 'koreksicepat-app',
+  storageBucket: 'koreksicepat-app.firebasestorage.app',
+  messagingSenderId: '893061703393',
+  appId: '1:893061703393:web:ad588daaa5a81d204039a0',
 };
 
-/**
- * Scan answer sheet image using Gemini Interactions API.
- */
-export async function scanSheetWithAI(img, { apiKey, model = 'gemini-4-hydrogen', readEssay = true }) {
-  if (!apiKey || !apiKey.trim()) {
-    throw new Error('Masukkan Gemini API Key terlebih dahulu di menu ⚙ Pengaturan AI.');
+const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
+const ai = getAI(app, { backend: new GoogleAIBackend() });
+
+// Tried in order; falls back to the next one if a model is unavailable on this project.
+const MODEL_CHAIN = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+
+function imageToBase64(img, maxDim = 2000) {
+  let w = img.naturalWidth || img.width;
+  let h = img.naturalHeight || img.height;
+  if (w > maxDim || h > maxDim) {
+    const s = maxDim / Math.max(w, h);
+    w = Math.round(w * s);
+    h = Math.round(h * s);
   }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  c.getContext('2d').drawImage(img, 0, 0, w, h);
+  return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+}
 
-  const base64Data = imageToBase64(img);
+function buildPrompt(readEssay) {
+  return `Kamu adalah guru pemeriksa lembar jawaban ujian SMA di Indonesia. Baca foto lembar jawaban ini dengan sangat teliti.
 
-  const promptText = `Kamu adalah pemeriksa lembar jawaban ujian sekolah di Indonesia yang sangat teliti.
-Perhatikan foto lembar jawaban ini dengan seksama:
+IDENTITAS: baca Nama, Kelas/Program, Mata Pelajaran, No. Peserta (tulisan tangan di bagian atas).
 
-1. IDENTITAS SISWA: Baca tulisan tangan pada bagian atas: Nama, Kelas/Program, Mata Pelajaran, dan No. Peserta.
-2. BAGIAN A — PILIHAN GANDA (Nomor 1 sampai 40, Opsi A, B, C, D, E):
-   - Lembar jawaban berbentuk TABEL KOTAK-KOTAK:
-     * Tabel 1: Nomor 1 s/d 20 (kolom 1..20, baris A..E)
-     * Tabel 2: Nomor 21 s/d 40 (kolom 21..40, baris A..E)
-   - ATURAN SANGAT PENTING (WAJIB TELITI):
-     * Jawaban SAH ditandai dengan tanda silang (X) yang bersih di dalam kotak.
-     * Jawaban BATAL / RALAT ditandai dengan:
-       - Tanda sama dengan (=) di atas tanda silang X (menjadi X ditimpa garis horizontal =), ATAU
-       - Dicoret / diarsir / diblok penuh.
-     * Jika dalam satu nomor soal ada kotak yang dicoret (= atau arsir) DAN ada kotak lain yang disilang X bersih:
-       - Masukkan opsi yang dicoret ke array "cancelled" (dengan type "=" atau "coret").
-       - Ambil opsi X yang bersih sebagai "final_answer".
-       - Set "status" menjadi "CHANGED" dan isi "note" misalnya "Dicoret C (=) → Diganti B".
-     * Jika tidak ada coretan dan hanya 1 tanda X bersih: set "status" = "OK", "cancelled" = [].
-     * Jika ada 2 atau lebih tanda X bersih tanpa tanda batal (= / coret): set "status" = "MULTIPLE", "final_answer" = "A/B".
-     * Jika tidak ada jawaban sah sama sekali: set "status" = "EMPTY", "final_answer" = "".
-   - Pastikan mengembalikan TEPAT 40 item berurutan dari nomor 1 sampai 40.
-3. ${readEssay ? 'BAGIAN B — ESSAY: Transkripsikan secara ringkas dan rapi jawaban essay tulisan tangan siswa per nomor.' : 'BAGIAN B — ESSAY: Kosongkan field essay_summary.'}
+BAGIAN A - PILIHAN GANDA (40 soal):
+- Ada 2 tabel kotak-kotak. Tabel 1 = nomor 1-20 (kolom), Tabel 2 = nomor 21-40 (kolom). Baris = opsi A, B, C, D, E dari atas ke bawah.
+- Untuk SETIAP nomor, lihat kolom nomor itu dan tentukan di baris mana ada tanda silang (X).
+- Hati-hati membaca baris: hitung baris dari atas (A paling atas, E paling bawah). Jangan tertukar dengan baris sebelahnya. Ujung silang yang melewati garis kotak tetap milik kotak tempat pusat silangnya berada.
+- Silang X bersih = jawaban sah.
+- Silang yang ditimpa tanda sama dengan (=), atau diarsir/dicoret tebal = DIBATALKAN.
+- Jika ada yang dibatalkan dan ada silang bersih lain di nomor yang sama: jawaban = silang bersih, status "CHANGED".
+- Hanya 1 silang bersih tanpa coretan: status "OK".
+- 2+ silang bersih tanpa coretan: answer gabungan seperti "A/C", status "MULTIPLE".
+- Tidak ada jawaban sah: answer "", status "EMPTY".
+- JANGAN mengarang coretan. Hanya tandai "cancelled" jika benar-benar terlihat tanda = atau arsiran di kotak itu.
 
-Kembalikan HANYA JSON sesuai skema.`;
+${readEssay ? 'BAGIAN B - ESSAY: ringkas jawaban essay per nomor dalam essay_summary.' : 'essay_summary diisi string kosong.'}
 
-  const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
+Balas HANYA JSON dengan format persis:
+{
+  "student": {"nama": "", "kelas": "", "mapel": "", "no_peserta": ""},
+  "answers": [
+    {"number": 1, "answer": "A", "cancelled": [{"option": "C", "type": "="}], "status": "CHANGED"}
+  ],
+  "essay_summary": ""
+}
+"answers" harus berisi tepat 40 item, nomor 1 sampai 40 berurutan. "type" isinya "=" atau "coret".`;
+}
 
-  const interaction = await ai.interactions.create({
-    model,
-    store: false,
-    input: [
-      { type: 'text', text: promptText },
-      { type: 'image', data: base64Data, mime_type: 'image/jpeg' },
-    ],
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: RESPONSE_SCHEMA,
-    },
-  });
-
-  const rawText = interaction.output_text;
-  if (!rawText) {
-    throw new Error('AI tidak mengembalikan hasil teks. Coba lagi.');
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const m = text.match(/\{[\s\S]*\}/);
+    if (m) return JSON.parse(m[0]);
+    throw new Error('Respons AI bukan JSON yang valid.');
   }
+}
 
-  const parsed = JSON.parse(rawText);
+export async function scanSheetWithAI(img, { model, readEssay = true } = {}) {
+  const base64 = imageToBase64(img);
+  const prompt = buildPrompt(readEssay);
+  const chain = model ? [model, ...MODEL_CHAIN.filter((m) => m !== model)] : MODEL_CHAIN;
+
+  let lastErr = null;
+  let text = null;
+  for (const name of chain) {
+    try {
+      const gm = getGenerativeModel(ai, {
+        model: name,
+        generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+      });
+      const result = await gm.generateContent([
+        prompt,
+        { inlineData: { data: base64, mimeType: 'image/jpeg' } },
+      ]);
+      text = result.response.text();
+      break;
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      // Only fall through to the next model for "model not found / not supported" errors
+      if (!/not found|404|not supported|unsupported|is not available/i.test(msg)) {
+        throw friendlyError(err);
+      }
+    }
+  }
+  if (text == null) throw friendlyError(lastErr);
+
+  const parsed = parseJson(text);
   const byNum = new Map();
-  for (const item of parsed.answers || []) {
-    byNum.set(Number(item.number), item);
-  }
+  for (const it of parsed.answers || []) byNum.set(Number(it.number), it);
 
   const questions = [];
   for (let n = 1; n <= 40; n++) {
-    const it = byNum.get(n) || { number: n, final_answer: '', cancelled: [], status: 'EMPTY', note: '' };
-    const cleanAns = String(it.final_answer || '').toUpperCase().trim();
+    const it = byNum.get(n) || { answer: '', cancelled: [], status: 'EMPTY' };
+    const answer = String(it.answer ?? it.final_answer ?? '').toUpperCase().replace(/\s/g, '');
     const cancelled = Array.isArray(it.cancelled)
-      ? it.cancelled.map((c) => ({
-          option: String(c.option || '').toUpperCase().trim(),
-          type: c.type === '=' ? '=' : 'coret',
-        }))
+      ? it.cancelled
+          .map((c) => ({
+            option: String(c.option || '').toUpperCase().trim(),
+            type: c.type === '=' ? '=' : 'coret',
+          }))
+          .filter((c) => /^[A-E]$/.test(c.option))
       : [];
-
+    const status = it.status || (answer ? (cancelled.length ? 'CHANGED' : 'OK') : 'EMPTY');
     questions.push({
       number: n,
       tableIndex: n <= 20 ? 1 : 2,
       col: n <= 20 ? n - 1 : n - 21,
-      answer: cleanAns,
+      answer,
       cancelled,
-      detectionStatus: it.status || (cleanAns ? (cancelled.length ? 'CHANGED' : 'OK') : 'EMPTY'),
-      note: it.note || (cancelled.length && cleanAns ? `Dicoret ${cancelled.map((c) => `${c.option} (${c.type})`).join(', ')} → Diganti ${cleanAns}` : ''),
+      detectionStatus: status,
+      note:
+        cancelled.length && answer
+          ? `Dicoret ${cancelled.map((c) => `${c.option} (${c.type})`).join(', ')} → Diganti ${answer}`
+          : '',
       cells: [],
       thumb: null,
       manualOverride: false,
@@ -171,4 +145,15 @@ Kembalikan HANYA JSON sesuai skema.`;
     questions,
     essaySummary: parsed.essay_summary || '',
   };
+}
+
+function friendlyError(err) {
+  const msg = String(err?.message || err || '');
+  if (/api-not-enabled|has not been used|disabled|SERVICE_DISABLED|firebasevertexai|firebaseml/i.test(msg)) {
+    return new Error('AI Logic belum diaktifkan di Firebase Console (AI Logic → Get started → Gemini Developer API).');
+  }
+  if (/quota|429|RESOURCE_EXHAUSTED/i.test(msg)) {
+    return new Error('Kuota AI gratis habis sementara. Coba lagi beberapa menit lagi.');
+  }
+  return new Error(msg || 'Gagal menghubungi AI.');
 }

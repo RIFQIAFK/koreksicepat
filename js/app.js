@@ -6,8 +6,8 @@ import {
   autoDetectTableQuads,
   autoOrientSheetToCanvas,
   rotateSourceToCanvas,
-} from './omr-engine.js?v=5';
-import { scanSheetWithAI } from './ai-vision.js?v=5';
+} from './omr-engine.js?v=7';
+import { scanSheetWithAI } from './ai-vision.js?v=7';
 
 // ==================== CONSTANTS & STORAGE KEYS ====================
 const STORAGE_KEYS = {
@@ -238,9 +238,6 @@ function setMode(mode) {
 els.btnModeOffline.addEventListener('click', () => setMode('offline'));
 els.btnModeAI.addEventListener('click', () => {
   setMode('ai');
-  if (!state.settings.apiKey) {
-    showToast('Tips: Masukkan Gemini API Key di ⚙ Pengaturan AI untuk Mode AI Vision.');
-  }
 });
 
 // ==================== LIVE CAMERA ENGINE ====================
@@ -726,6 +723,7 @@ function onPointerMove(evt) {
   const q = state.quads[state.dragging.table];
   q[state.dragging.idx] = { x: nx, y: ny };
   delete q._colU;
+  delete q._rowV;
   delete q._bowTop;
   delete q._bowBot;
   drawCanvas();
@@ -800,11 +798,6 @@ function runOfflineScan(notify = true) {
 
 async function runAIScan() {
   if (!state.image || state.isScanning) return;
-  if (!state.settings.apiKey) {
-    openSettingsModal();
-    showToast('Masukkan Gemini API Key terlebih dahulu untuk Mode AI Vision.');
-    return;
-  }
 
   state.isScanning = true;
   els.btnScanNow.disabled = true;
@@ -812,7 +805,6 @@ async function runAIScan() {
 
   try {
     const aiRes = await scanSheetWithAI(state.image, {
-      apiKey: state.settings.apiKey,
       model: state.settings.model,
       readEssay: state.settings.readEssay,
     });
@@ -832,11 +824,12 @@ async function runAIScan() {
     showToast(`AI Vision selesai! ${ralatCount} soal dengan coretan (=) / ganti jawaban terdeteksi.`);
   } catch (err) {
     console.error(err);
-    showToast(`Gagal scan AI: ${err.message}`);
+    showToast(`Gagal scan AI: ${err.message} — memakai mode offline sementara.`);
+    runOfflineScan(false);
   } finally {
     state.isScanning = false;
     els.btnScanNow.disabled = false;
-    els.btnScanNow.textContent = '🔍 Pindai & Koreksi';
+    els.btnScanNow.textContent = '🔍 Koreksi Ulang';
   }
 }
 
@@ -1314,7 +1307,6 @@ els.btnClearRekap.addEventListener('click', () => {
 
 // ==================== SETTINGS MODAL ====================
 function openSettingsModal() {
-  els.inpGeminiKey.value = state.settings.apiKey || '';
   els.selGeminiModel.value = state.settings.model || 'gemini-4-hydrogen';
   els.chkAIReadEssay.checked = state.settings.readEssay !== false;
   els.settingsModal.hidden = false;
@@ -1330,7 +1322,6 @@ els.settingsModal.addEventListener('click', (e) => {
 
 els.btnSaveSettings.addEventListener('click', () => {
   state.settings = {
-    apiKey: els.inpGeminiKey.value.trim(),
     model: els.selGeminiModel.value,
     readEssay: els.chkAIReadEssay.checked,
   };

@@ -176,38 +176,14 @@ export function autoOrientSheetToCanvas(img) {
     bestSkew = quads._detected ? (quads._skewDeg || 0) : 0;
   }
 
-  // Apply 90-deg multiple rotation + fine tilt straightening onto the crisp output canvas!
-  const uprightCanvas = rotateSourceToCanvas(baseCanvas, bestRot);
-  let finalCanvas = uprightCanvas;
-  let appliedTilt = 0;
-
-  if (Math.abs(bestSkew) >= 0.8) {
-    appliedTilt = -bestSkew;
-    const rad = (-bestSkew * Math.PI) / 180;
-    const absCos = Math.abs(Math.cos(rad));
-    const absSin = Math.abs(Math.sin(rad));
-    // Expand bounds slightly so Column 1 & Column 20 near image edges are NEVER clipped!
-    const expW = Math.round(uprightCanvas.width * absCos + uprightCanvas.height * absSin);
-    const expH = Math.round(uprightCanvas.width * absSin + uprightCanvas.height * absCos);
-    const capScale = Math.min(1, MAX_OUT / Math.max(expW, expH));
-    finalCanvas = document.createElement('canvas');
-    finalCanvas.width = Math.round(expW * capScale);
-    finalCanvas.height = Math.round(expH * capScale);
-    const fctx = finalCanvas.getContext('2d');
-    fctx.fillStyle = '#ffffff';
-    fctx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
-    fctx.save();
-    fctx.translate(finalCanvas.width * 0.5, finalCanvas.height * 0.5);
-    fctx.scale(capScale, capScale);
-    fctx.rotate(rad);
-    fctx.drawImage(uprightCanvas, -uprightCanvas.width * 0.5, -uprightCanvas.height * 0.5);
-    fctx.restore();
-  }
+  // Keep crisp original orientation pixels (only rotate 90/270 when truly sideways).
+  // Fine tilt (-16..+16 deg) is handled directly by autoDetectTableQuads without resampling blur!
+  const finalCanvas = bestRot === 0 ? baseCanvas : rotateSourceToCanvas(baseCanvas, bestRot);
 
   return {
     canvas: finalCanvas,
     appliedRotation: bestRot,
-    appliedTilt,
+    appliedTilt: 0,
   };
 }
 
@@ -248,25 +224,33 @@ export function quadPoint(quad, u, v) {
     uMapped = quad._colU[cIdx] * (1 - frac) + quad._colU[cIdx + 1] * frac;
   }
 
+  let vMapped = v;
+  if (quad._rowV && quad._rowV.length === 6 && v >= 0 && v <= 1) {
+    const rowFloat = v * 5;
+    const rIdx = Math.min(4, Math.max(0, Math.floor(rowFloat)));
+    const frac = rowFloat - rIdx;
+    vMapped = quad._rowV[rIdx] * (1 - frac) + quad._rowV[rIdx + 1] * frac;
+  }
+
   let x, y;
   const H = computeHomography(quad);
   if (H) {
-    const w = H[6] * uMapped + H[7] * v + 1;
-    x = (H[0] * uMapped + H[1] * v + H[2]) / w;
-    y = (H[3] * uMapped + H[4] * v + H[5]) / w;
+    const w = H[6] * uMapped + H[7] * vMapped + 1;
+    x = (H[0] * uMapped + H[1] * vMapped + H[2]) / w;
+    y = (H[3] * uMapped + H[4] * vMapped + H[5]) / w;
   } else {
     const [tl, tr, br, bl] = quad;
     const topX = tl.x + (tr.x - tl.x) * uMapped;
     const topY = tl.y + (tr.y - tl.y) * uMapped;
     const botX = bl.x + (br.x - bl.x) * uMapped;
     const botY = bl.y + (br.y - bl.y) * uMapped;
-    x = topX + (botX - topX) * v;
-    y = topY + (botY - topY) * v;
+    x = topX + (botX - topX) * vMapped;
+    y = topY + (botY - topY) * vMapped;
   }
 
   if (quad._bowTop !== undefined && quad._bowBot !== undefined) {
     const parabola = 4 * uMapped * (1 - uMapped);
-    y += (quad._bowTop * (1 - v) + quad._bowBot * v) * parabola;
+    y += (quad._bowTop * (1 - vMapped) + quad._bowBot * vMapped) * parabola;
   }
 
   return { x, y };
@@ -792,10 +776,10 @@ export function autoDetectTableQuads(img) {
     }
   }
 
-  // 12 vertical slices across central body [0.20W .. 0.88W]
-  const SLICES = 12;
-  const xBodyStart = Math.floor(workW * 0.20);
-  const xBodyEnd = Math.floor(workW * 0.88);
+  // 16 vertical slices spanning [0.08W .. 0.92W] so close-up tables are tracked all the way to the edges!
+  const SLICES = 16;
+  const xBodyStart = Math.floor(workW * 0.08);
+  const xBodyEnd = Math.floor(workW * 0.92);
   const sliceW = (xBodyEnd - xBodyStart) / SLICES;
 
   const hProf = Array.from({ length: SLICES }, () => new Float32Array(workH));
@@ -834,27 +818,39 @@ export function autoDetectTableQuads(img) {
     return (vRowPrefix[b] - vRowPrefix[a]) / (b - a);
   };
 
+  // Helper: peak value in 1D profile within [idx-rad .. idx+rad]
+  const peakAround = (arr, idx, rad, maxLen) => {
+    const lo = Math.max(1, idx - rad);
+    const hi = Math.min(maxLen - 2, idx + rad);
+    let m = 0;
+    for (let i = lo; i <= hi; i++) {
+      if (arr[i] > m) m = arr[i];
+    }
+    return m;
+  };
+
   const evaluatePeriodicComb = (y0, y1, pitchEst) => {
     const ya = Math.max(4, Math.floor(y0 + 0.08 * (y1 - y0)));
     const yb = Math.min(workH - 5, Math.ceil(y1 - 0.08 * (y1 - y0)));
     if (yb - ya < 8) return { bestScore: 0, labelAsym: 0 };
 
+    const tol = Math.max(1, Math.round(pitchEst * 0.10));
     let activeSlices = 0;
     for (let s = 0; s < SLICES; s++) {
       let sSum = 0;
       for (let r = 0; r <= 5; r++) {
         const yr = Math.round(y0 + r * pitchEst);
         if (yr >= 2 && yr < workH - 2) {
-          sSum += Math.max(hProf[s][yr - 1], hProf[s][yr], hProf[s][yr + 1]);
+          sSum += peakAround(hProf[s], yr, tol, workH);
         }
       }
-      if (sSum / 6 >= 0.026) activeSlices++;
+      if (sSum / 6 >= 0.024) activeSlices++;
     }
-    if (activeSlices < 7) return { bestScore: 0, labelAsym: 0 };
+    if (activeSlices < 8) return { bestScore: 0, labelAsym: 0 };
 
     const prof = new Float32Array(workW);
     const rows = Math.max(1, Math.ceil((yb - ya + 1) / 2));
-    for (let x = 6; x < workW - 6; x++) {
+    for (let x = 4; x < workW - 4; x++) {
       let sum = 0;
       for (let y = ya; y <= yb; y += 2) {
         sum += VMap[y * workW + x];
@@ -866,32 +862,34 @@ export function autoDetectTableQuads(img) {
       vSm[x] = 0.25 * prof[x - 1] + 0.5 * prof[x] + 0.25 * prof[x + 1];
     }
 
-    const minW20 = Math.max(Math.floor(workW * 0.28), Math.floor(pitchEst * 13));
-    const maxW20 = Math.min(Math.floor(workW * 0.93), Math.ceil(pitchEst * 52));
+    const minW20 = Math.max(Math.floor(workW * 0.26), Math.floor(pitchEst * 13));
+    const maxW20 = Math.min(Math.floor(workW * 0.95), Math.ceil(pitchEst * 55));
     let bestScore = 0;
     let bestLabelAsym = 0;
 
-    for (let x0 = Math.floor(workW * 0.05); x0 <= Math.floor(workW * 0.48); x0 += 4) {
-      if (Math.max(vSm[x0 - 1], vSm[x0], vSm[x0 + 1]) < 0.025) continue;
+    for (let x0 = Math.floor(workW * 0.03); x0 <= Math.floor(workW * 0.48); x0 += 4) {
+      if (peakAround(vSm, x0, 2, workW) < 0.024) continue;
       for (let w20 = minW20; w20 <= maxW20; w20 += 5) {
         const x20 = x0 + w20;
-        if (x20 >= workW - 5) break;
+        if (x20 >= workW - 3) break;
         const colW = w20 / 20;
         let tSum = 0;
         let mSum = 0;
         let hitTeeth = 0;
         for (let k = 0; k <= 20; k++) {
           const xk = Math.round(x0 + k * colW);
-          const tv = Math.max(vSm[xk - 1], vSm[xk], vSm[xk + 1]);
+          const tv = peakAround(vSm, xk, 2, workW);
           tSum += tv;
-          if (tv >= 0.028) hitTeeth++;
+          if (tv >= 0.026) hitTeeth++;
           if (k < 20) mSum += vSm[Math.round(x0 + (k + 0.5) * colW)];
         }
         if (hitTeeth < 12) continue;
-        const sc = tSum / 21 - 0.75 * (mSum / 20);
+        const teethAvg = tSum / 21;
+        const midAvg = mSum / 20;
+        if (teethAvg < midAvg * 1.35) continue;
+        const sc = teethAvg - 0.75 * midAvg;
         if (sc > bestScore) {
           bestScore = sc;
-          // Check whether wide "Nomor/Jawaban" outer border exists on LEFT (upright) vs RIGHT (180 upside-down)
           const rad = Math.max(3, Math.round(colW * 0.5));
           let leftB = 0, rightB = 0;
           const xl = Math.round(x0 - w20 * 0.152);
@@ -912,9 +910,11 @@ export function autoDetectTableQuads(img) {
   const maxPitch = Math.min(95, workH * 0.088);
   const pitchStep = 0.5;
 
+  // Average the central 6 slices [5..10] for robust initial vertical ladder detection
   const centerH = new Float32Array(workH);
   for (let y = 0; y < workH; y++) {
-    centerH[y] = (hProf[4][y] + hProf[5][y] + hProf[6][y] + hProf[7][y]) * 0.25;
+    centerH[y] =
+      (hProf[5][y] + hProf[6][y] + hProf[7][y] + hProf[8][y] + hProf[9][y] + hProf[10][y]) / 6;
   }
 
   const candidates = [];
@@ -922,22 +922,23 @@ export function autoDetectTableQuads(img) {
   const ySearchMax = Math.floor(workH * 0.92);
 
   for (let yTop = ySearchMin; yTop < ySearchMax; yTop += 2) {
-    if (centerH[yTop] < 0.028 && centerH[yTop + 1] < 0.028) continue;
+    if (centerH[yTop] < 0.026 && centerH[yTop + 1] < 0.026) continue;
 
     let bestForY = null;
     for (let pitch = minPitch; pitch <= maxPitch; pitch += pitchStep) {
       const yBot = yTop + 5 * pitch;
       if (yBot >= workH - 4) break;
 
+      const tol = Math.max(1, Math.round(pitch * 0.10));
       let rungSum = 0;
       let weakRungs = 0;
       for (let r = 0; r <= 5; r++) {
         const yr = Math.round(yTop + r * pitch);
-        const val = Math.max(centerH[yr - 1], centerH[yr], centerH[yr + 1]);
+        const val = peakAround(centerH, yr, tol, workH);
         rungSum += val;
         if (val < 0.018) weakRungs++;
       }
-      if (weakRungs > 1) continue; // Allow at most 1 slightly faint photocopied rung!
+      if (weakRungs > 1) continue;
 
       const rungAvg = rungSum / 6;
       const vInside = meanVDensity(yTop + 0.2 * pitch, yBot - 0.2 * pitch);
@@ -948,12 +949,12 @@ export function autoDetectTableQuads(img) {
 
       let midPenalty = 0;
       for (let r = 0; r < 5; r++) {
-        midPenalty += centerH[Math.round(yTop + (r + 0.5) * pitch)];
+        const ym = Math.round(yTop + (r + 0.5) * pitch);
+        midPenalty += peakAround(centerH, ym, Math.max(1, tol), workH);
       }
       midPenalty /= 5;
 
-      // Bonus for vertical lines continuing upward into "Nomor 1..20" header (vAbove) while stopping below Row E (vBelow)!
-      const score = rungAvg + 0.85 * vInside + 0.18 * vAbove - 1.15 * vBelow - 0.55 * midPenalty;
+      const score = rungAvg + 0.85 * vInside + 0.18 * vAbove - 1.15 * vBelow - 0.90 * midPenalty;
       if (!bestForY || score > bestForY.score) {
         bestForY = { yTop, yBot, pitch, score };
       }
@@ -1021,6 +1022,7 @@ export function autoDetectTableQuads(img) {
   const fitFullTableMesh = (seed) => {
     const sliceTop = new Float32Array(SLICES);
     const slicePitch = new Float32Array(SLICES);
+    const rungTol = Math.max(1, Math.round(seed.pitch * 0.10));
 
     const scoreSlice = (s, yT, p) => {
       let sum = 0;
@@ -1028,17 +1030,18 @@ export function autoDetectTableQuads(img) {
       for (let r = 0; r <= 5; r++) {
         const yr = Math.round(yT + r * p);
         if (yr < 2 || yr >= workH - 2) return -1;
-        sum += Math.max(prof[yr - 1], prof[yr], prof[yr + 1]);
+        sum += peakAround(prof, yr, rungTol, workH);
       }
       return sum / 6;
     };
 
-    for (const s0 of [5, 6]) {
+    // Seed central slices 7 & 8
+    for (const s0 of [7, 8]) {
       let bestY = seed.yTop;
       let bestP = seed.pitch;
       let bestS = -1;
       for (let dy = -4; dy <= 4; dy += 0.5) {
-        for (let dp = -1.0; dp <= 1.0; dp += 0.25) {
+        for (let dp = -1.2; dp <= 1.2; dp += 0.25) {
           const sc = scoreSlice(s0, seed.yTop + dy, seed.pitch + dp);
           if (sc > bestS) {
             bestS = sc;
@@ -1070,38 +1073,51 @@ export function autoDetectTableQuads(img) {
             }
           }
         }
-        sliceTop[s] = bestY;
-        slicePitch[s] = bestP;
+        // Only accept if slice actually sees the horizontal lines; otherwise hold previous slope!
+        sliceTop[s] = bestS > 0.020 ? bestY : prevY;
+        slicePitch[s] = bestS > 0.020 ? bestP : prevP;
       }
     };
 
-    propagate(4, 0, -1);
-    propagate(7, SLICES - 1, 1);
+    propagate(6, 0, -1);
+    propagate(9, SLICES - 1, 1);
 
     const xCenterOfSlice = (s) => xBodyStart + (s + 0.5) * sliceW;
-    const leftSlopeTop = (sliceTop[3] - sliceTop[0]) / (3 * sliceW);
-    const rightSlopeTop = (sliceTop[11] - sliceTop[8]) / (3 * sliceW);
     const sliceBot = Float32Array.from({ length: SLICES }, (_, s) => sliceTop[s] + 5 * slicePitch[s]);
-    const leftSlopeBot = (sliceBot[3] - sliceBot[0]) / (3 * sliceW);
-    const rightSlopeBot = (sliceBot[11] - sliceBot[8]) / (3 * sliceW);
 
-    const evalY = (x, arr, lSlope, rSlope) => {
+    // Robust linear slope across inner slices [3..12] (avoids noisy edge-slice extrapolation!)
+    const fitSlope = (arr) => {
+      let sumX = 0, sumY = 0, sumXX = 0, sumXY = 0, cnt = 0;
+      for (let s = 3; s <= 12; s++) {
+        const x = s - 7.5;
+        sumX += x;
+        sumY += arr[s];
+        sumXX += x * x;
+        sumXY += x * arr[s];
+        cnt++;
+      }
+      const denom = cnt * sumXX - sumX * sumX;
+      return denom !== 0 ? ((cnt * sumXY - sumX * sumY) / denom) / sliceW : 0;
+    };
+    const slopeTop = fitSlope(sliceTop);
+    const slopeBot = fitSlope(sliceBot);
+
+    const evalY = (x, arr, slope) => {
       const f = (x - (xBodyStart + 0.5 * sliceW)) / sliceW;
-      if (f <= 0) return arr[0] + (x - xCenterOfSlice(0)) * lSlope;
-      if (f >= SLICES - 1) return arr[SLICES - 1] + (x - xCenterOfSlice(SLICES - 1)) * rSlope;
+      if (f <= 2) return arr[2] + (x - xCenterOfSlice(2)) * slope;
+      if (f >= SLICES - 3) return arr[SLICES - 3] + (x - xCenterOfSlice(SLICES - 3)) * slope;
       const idx = Math.floor(f);
       const t = f - idx;
       return arr[idx] * (1 - t) + arr[idx + 1] * t;
     };
 
-    const yTopAt = (x) => evalY(x, sliceTop, leftSlopeTop, rightSlopeTop);
-    const yBotAt = (x) => evalY(x, sliceBot, leftSlopeBot, rightSlopeBot);
+    const yTopAt = (x) => evalY(x, sliceTop, slopeTop);
+    const yBotAt = (x) => evalY(x, sliceBot, slopeBot);
 
     // 5. LOCK EXACT HORIZONTAL TABLE SPAN [xOuterLeft .. xOuterRight] USING THE 6 HORIZONTAL RUNGS!
-    // The 6 printed horizontal lines of the table ONLY exist between the left edge of "Nomor/Jawaban"
-    // and the right edge of Column 20 — they NEVER extend into the white margin or dark bedsheet!
+    const spanTol = Math.max(2, Math.round(seed.pitch * 0.12));
     const rungPres = new Float32Array(workW);
-    for (let x = 4; x < workW - 4; x++) {
+    for (let x = 2; x < workW - 2; x++) {
       const yt = yTopAt(x);
       const yb = yBotAt(x);
       const pRow = (yb - yt) / 5;
@@ -1110,16 +1126,21 @@ export function autoDetectTableQuads(img) {
       for (let r = 0; r <= 5; r++) {
         const yr = Math.round(yt + r * pRow);
         if (yr >= 2 && yr < workH - 2) {
-          const hv = Math.max(HMap[(yr - 1) * workW + x], HMap[yr * workW + x], HMap[(yr + 1) * workW + x]);
+          let hv = 0;
+          for (let dy = -spanTol; dy <= spanTol; dy++) {
+            const py = yr + dy;
+            if (py >= 0 && py < workH) {
+              const v = HMap[py * workW + x];
+              if (v > hv) hv = v;
+            }
+          }
           sumH += hv;
-          if (hv >= 0.045) hitRungs++;
+          if (hv >= 0.025) hitRungs++;
         }
       }
-      // Require at least 4 of the 6 horizontal lines to be present at column x
       rungPres[x] = hitRungs >= 4 ? sumH / 6 : 0;
     }
 
-    // Smooth rungPres with a 13px moving average to bridge tiny pen/print breaks
     const rungSm = new Float32Array(workW);
     const winR = 6;
     for (let x = winR; x < workW - winR; x++) {
@@ -1128,14 +1149,12 @@ export function autoDetectTableQuads(img) {
       rungSm[x] = s / (2 * winR + 1);
     }
 
-    // Find the longest continuous run where rungSm[x] >= threshold (the exact table span!)
     let peakRung = 0;
     for (let x = Math.floor(workW * 0.25); x < Math.floor(workW * 0.75); x++) {
       if (rungSm[x] > peakRung) peakRung = rungSm[x];
     }
-    const spanTh = Math.max(0.025, peakRung * 0.30);
+    const spanTh = Math.max(0.015, peakRung * 0.16);
 
-    // Expand outward from the center of the page (x = 0.5*workW) to find exact xOuterLeft & xOuterRight
     let seedX = Math.floor(workW * 0.5);
     let bestSeedV = -1;
     for (let x = Math.floor(workW * 0.35); x <= Math.floor(workW * 0.65); x++) {
@@ -1145,10 +1164,10 @@ export function autoDetectTableQuads(img) {
       }
     }
 
-    const maxGapPx = Math.max(10, Math.round(workW * 0.022));
+    const maxGapPx = Math.max(12, Math.round(workW * 0.025));
     let xOuterLeft = seedX;
     let gap = 0;
-    for (let x = seedX; x >= 4; x--) {
+    for (let x = seedX; x >= 2; x--) {
       if (rungSm[x] >= spanTh) {
         xOuterLeft = x;
         gap = 0;
@@ -1160,7 +1179,7 @@ export function autoDetectTableQuads(img) {
 
     let xOuterRight = seedX;
     gap = 0;
-    for (let x = seedX; x < workW - 4; x++) {
+    for (let x = seedX; x < workW - 2; x++) {
       if (rungSm[x] >= spanTh) {
         xOuterRight = x;
         gap = 0;
@@ -1171,21 +1190,19 @@ export function autoDetectTableQuads(img) {
     }
 
     const totalOuterW = Math.max(80, xOuterRight - xOuterLeft);
-    // Expected Col 1 left border is ~13.2% inside [xOuterLeft .. xOuterRight],
-    // and Col 20 right border is right at xOuterRight!
-    const estX0 = Math.round(xOuterLeft + totalOuterW * 0.132);
-    const estX20 = xOuterRight;
-    const x0Min = Math.max(xOuterLeft + 8, Math.round(estX0 - totalOuterW * 0.055));
-    const x0Max = Math.min(xOuterRight - 40, Math.round(estX0 + totalOuterW * 0.055));
-    const x20Min = Math.max(x0Max + 20, Math.round(estX20 - totalOuterW * 0.045));
-    const x20Max = Math.min(workW - 4, Math.round(estX20 + totalOuterW * 0.030));
+    // Wide flexible search window for Col 1 left (4%..24% inside xOuterLeft) and Col 20 right (around xOuterRight)
+    // so it works even if "Nomor/Jawaban" width varies or is partially cropped on close-ups!
+    const x0Min = Math.max(2, Math.round(xOuterLeft + totalOuterW * 0.02));
+    const x0Max = Math.min(xOuterRight - 40, Math.round(xOuterLeft + totalOuterW * 0.24));
+    const x20Min = Math.max(x0Max + 20, Math.round(xOuterRight - totalOuterW * 0.09));
+    const x20Max = Math.min(workW - 2, Math.round(xOuterRight + totalOuterW * 0.03));
 
-    const meanH = sliceBot[5] - sliceTop[5];
+    const meanH = sliceBot[7] - sliceTop[7];
     let bestComb = null;
 
     for (let shear = -meanH * 0.14; shear <= meanH * 0.14; shear += Math.max(0.75, meanH * 0.035)) {
       const vProf = new Float32Array(workW);
-      for (let x = 6; x < workW - 6; x++) {
+      for (let x = 2; x < workW - 2; x++) {
         const yt = yTopAt(x);
         const yb = yBotAt(x);
         const hBand = Math.max(8, yb - yt);
@@ -1208,30 +1225,35 @@ export function autoDetectTableQuads(img) {
         vSmooth[x] = 0.25 * vProf[x - 1] + 0.5 * vProf[x] + 0.25 * vProf[x + 1];
       }
 
-      // Search 21-tooth periodic comb STRICTLY anchored to the true horizontal rung span!
-      for (let x0 = x0Min; x0 <= x0Max; x0 += 1) {
+      for (let x0 = x0Min; x0 <= x0Max; x0 += 2) {
+        if (peakAround(vSmooth, x0, 2, workW) < 0.022) continue;
         for (let x20 = x20Min; x20 <= x20Max; x20 += 2) {
           const w20 = x20 - x0;
           if (w20 < 40) continue;
           const colW = w20 / 20;
           let teethSum = 0;
           let midSum = 0;
+          let t1 = 0, t2 = 0;
 
           for (let k = 0; k <= 20; k++) {
             const xk = Math.round(x0 + k * colW);
-            teethSum += Math.max(vSmooth[xk - 1], vSmooth[xk], vSmooth[xk + 1]);
+            const tv = peakAround(vSmooth, xk, 1, workW);
+            teethSum += tv;
+            if (k === 1) t1 = tv;
+            if (k === 2) t2 = tv;
             if (k < 20) midSum += vSmooth[Math.round(x0 + (k + 0.5) * colW)];
           }
 
           const teethAvg = teethSum / 21;
+          // Reject x0 if it accidentally sits on the outer "Nomor/Jawaban" border (where k=1,2 are blank!)
+          if (t1 < teethAvg * 0.25 || t2 < teethAvg * 0.25) continue;
+
           const midAvg = midSum / 20;
+          const leftInsideLabel = x0 - Math.round(colW * 0.8) > 2 ? vSmooth[x0 - Math.round(colW * 0.8)] : 0;
+          const rightOutside = x20 + Math.round(colW) < workW - 2 ? vSmooth[x20 + Math.round(colW)] : 0;
+          const edgeBias = (Math.abs(x20 - xOuterRight) / totalOuterW) * 0.12;
 
-          // Gentle prior keeping x0 near estX0 and x20 near estX20
-          const anchorPenalty =
-            (Math.abs(x0 - estX0) / totalOuterW) * 0.15 +
-            (Math.abs(x20 - estX20) / totalOuterW) * 0.15;
-
-          const score = teethAvg - 0.65 * midAvg - anchorPenalty;
+          const score = teethAvg - 0.68 * midAvg - 0.35 * leftInsideLabel - 0.55 * rightOutside - edgeBias;
 
           if (!bestComb || score > bestComb.score) {
             bestComb = { x0, x20, shear, score, vSmooth };
@@ -1250,7 +1272,7 @@ export function autoDetectTableQuads(img) {
       for (let dx20 = -3; dx20 <= 3; dx20++) {
         const x0 = bestComb.x0 + dx0;
         const x20 = bestComb.x20 + dx20;
-        if (x0 < 4 || x20 >= workW - 4 || x20 - x0 < 40) continue;
+        if (x0 < 2 || x20 >= workW - 2 || x20 - x0 < 40) continue;
         const colW = (x20 - x0) / 20;
         let s = 0;
         for (let k = 0; k <= 20; k++) s += vSmooth[Math.round(x0 + k * colW)];
@@ -1269,7 +1291,7 @@ export function autoDetectTableQuads(img) {
       const rad = Math.max(2, Math.round(colW * 0.22));
       let bestX = ideal;
       let bestV = -1;
-      for (let x = Math.max(2, Math.round(ideal - rad)); x <= Math.min(workW - 3, Math.round(ideal + rad)); x++) {
+      for (let x = Math.max(2, Math.round(ideal - rad)); x <= Math.min(workW - 2, Math.round(ideal + rad)); x++) {
         const val = vSmooth[x] - Math.abs(x - ideal) * 0.004;
         if (val > bestV) {
           bestV = val;
@@ -1286,10 +1308,50 @@ export function autoDetectTableQuads(img) {
     colU[0] = 0;
     colU[20] = 1;
 
-    const yTL = yTopAt(realX0);
-    const yTR = yTopAt(realX20);
-    const yBL = yBotAt(realX0);
-    const yBR = yBotAt(realX20);
+    // 6. Snap individual 6 horizontal row dividers (A_top..E_bot) within +-14% of rowPitch!
+    // Fixes perspective foreshortening & slight print spacing differences between rows A-E!
+    const xMidSpan = Math.round(0.5 * (realX0 + realX20));
+    const yMidTop = yTopAt(xMidSpan);
+    const yMidBot = yBotAt(xMidSpan);
+    const midPitch = Math.max(4, (yMidBot - yMidTop) / 5);
+    const rowSnappedY = new Float32Array(6);
+    const rSnapRad = Math.max(2, Math.round(midPitch * 0.14));
+
+    for (let r = 0; r <= 5; r++) {
+      const idealY = yMidTop + r * midPitch;
+      let bestRY = idealY;
+      let bestRV = -1;
+      for (let y = Math.max(2, Math.round(idealY - rSnapRad)); y <= Math.min(workH - 3, Math.round(idealY + rSnapRad)); y++) {
+        // Average HMap strictly across the middle 60% of [realX0..realX20]
+        let hSum = 0;
+        let cnt = 0;
+        const xA = Math.round(realX0 + spanW * 0.20);
+        const xB = Math.round(realX0 + spanW * 0.80);
+        for (let x = xA; x <= xB; x += 2) {
+          hSum += HMap[y * workW + x];
+          cnt++;
+        }
+        const val = (cnt > 0 ? hSum / cnt : 0) - Math.abs(y - idealY) * 0.003;
+        if (val > bestRV) {
+          bestRV = val;
+          bestRY = y;
+        }
+      }
+      rowSnappedY[r] = bestRY;
+    }
+
+    const rowSpanY = Math.max(10, rowSnappedY[5] - rowSnappedY[0]);
+    const rowV = Array.from(rowSnappedY, (y) => (y - rowSnappedY[0]) / rowSpanY);
+    rowV[0] = 0;
+    rowV[5] = 1;
+
+    const topShift = rowSnappedY[0] - yMidTop;
+    const botShift = rowSnappedY[5] - yMidBot;
+
+    const yTL = yTopAt(realX0) + topShift;
+    const yTR = yTopAt(realX20) + topShift;
+    const yBL = yBotAt(realX0) + botShift;
+    const yBR = yBotAt(realX20) + botShift;
 
     const pTL = unrotateToNorm(realX0 - 0.5 * shear, yTL);
     const pTR = unrotateToNorm(realX20 - 0.5 * shear, yTR);
@@ -1297,11 +1359,12 @@ export function autoDetectTableQuads(img) {
     const pBL = unrotateToNorm(realX0 + 0.5 * shear, yBL);
 
     const xMid = 0.5 * (realX0 + realX20);
-    const pMidTop = unrotateToNorm(xMid - 0.5 * shear, yTopAt(xMid));
-    const pMidBot = unrotateToNorm(xMid + 0.5 * shear, yBotAt(xMid));
+    const pMidTop = unrotateToNorm(xMid - 0.5 * shear, rowSnappedY[0]);
+    const pMidBot = unrotateToNorm(xMid + 0.5 * shear, rowSnappedY[5]);
 
     const quad = [pTL, pTR, pBR, pBL];
     quad._colU = colU;
+    quad._rowV = rowV;
     quad._bowTop = pMidTop.y - 0.5 * (pTL.y + pTR.y);
     quad._bowBot = pMidBot.y - 0.5 * (pBL.y + pBR.y);
     return quad;
